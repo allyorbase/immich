@@ -3,7 +3,11 @@ import { Kysely } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { columns } from 'src/database';
 import { DummyValue, GenerateSql } from 'src/decorators';
-import { AssetEditActionItem, AssetEditActionItemResponseDto } from 'src/dtos/editing.dto';
+import {
+  parsePersistedAssetEditActionItem,
+  type AssetEditActionItem,
+  type PersistedAssetEditActionItem,
+} from 'src/dtos/editing.dto';
 import { DB } from 'src/schema';
 
 @Injectable()
@@ -11,7 +15,7 @@ export class AssetEditRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
   @GenerateSql({ params: [DummyValue.UUID] })
-  replaceAll(assetId: string, edits: AssetEditActionItem[]): Promise<AssetEditActionItemResponseDto[]> {
+  replaceAll(assetId: string, edits: AssetEditActionItem[]): Promise<PersistedAssetEditActionItem[]> {
     return this.db.transaction().execute(async (trx) => {
       // Serialize edit-list mutations with derivative publication. The media
       // repository takes this same row lock while checking the revision and
@@ -27,7 +31,7 @@ export class AssetEditRepository {
           .execute();
         return inserted
           .toSorted((left, right) => left.sequence - right.sequence)
-          .map(({ id, action, parameters }) => ({ id, action, parameters }));
+          .map(({ id, action, parameters }) => parsePersistedAssetEditActionItem({ id, action, parameters }));
       }
 
       return [];
@@ -35,13 +39,14 @@ export class AssetEditRepository {
   }
 
   @GenerateSql({ params: [DummyValue.UUID] })
-  getAll(assetId: string): Promise<AssetEditActionItemResponseDto[]> {
-    return this.db
+  async getAll(assetId: string): Promise<PersistedAssetEditActionItem[]> {
+    const edits = await this.db
       .selectFrom('asset_edit')
       .select(['id', 'action', 'parameters'])
       .where('assetId', '=', assetId)
       .orderBy('sequence', 'asc')
       .execute();
+    return edits.map(parsePersistedAssetEditActionItem);
   }
 
   @GenerateSql({ params: [DummyValue.UUID] })

@@ -152,6 +152,11 @@ const AssetEditActionItemSchema = z
 
 export type AssetEditActionItem = z.infer<typeof __AssetEditActionItemSchema>;
 export type AssetEditParameters = AssetEditActionItem['parameters'];
+const PersistedAssetEditActionItemSchema = z.object({ id: z.uuidv4() }).and(__AssetEditActionItemSchema);
+export type PersistedAssetEditActionItem = z.infer<typeof PersistedAssetEditActionItemSchema>;
+
+export const parsePersistedAssetEditActionItem = (value: unknown): PersistedAssetEditActionItem =>
+  PersistedAssetEditActionItemSchema.parse(value);
 
 function uniqueEditActions(edits: z.infer<typeof AssetEditActionItemSchema>[]): boolean {
   const keys = new Set<string>();
