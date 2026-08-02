@@ -219,7 +219,7 @@ export class MediaRepository {
       throw new Error('Fuji renderer returned an invalid response');
     }
 
-    return result as FujiRenderResponse;
+    return result as unknown as FujiRenderResponse;
   }
 
   async cleanupFujiRenderedFiles(paths: string[]): Promise<void> {
