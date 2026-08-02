@@ -827,45 +827,48 @@ describe(AssetService.name, () => {
       },
     );
 
-    it('queues a revisioned Fuji development job for an online X-T5 RAF', async () => {
-      const asset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
-        .exif({ make: 'FUJIFILM', model: 'X-T5' })
-        .build();
-      const edit = { action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters } as const;
-      const persistedEdits = [{ id: newUuid(), ...edit }];
-      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
-      mocks.asset.getForEdit.mockResolvedValue({
-        type: asset.type,
-        livePhotoVideoId: asset.livePhotoVideoId,
-        originalPath: asset.originalPath,
-        originalFileName: asset.originalFileName,
-        isOffline: false,
-        exifImageWidth: asset.exifInfo.exifImageWidth,
-        exifImageHeight: asset.exifInfo.exifImageHeight,
-        orientation: asset.exifInfo.orientation,
-        projectionType: asset.exifInfo.projectionType,
-        make: asset.exifInfo.make,
-        model: asset.exifInfo.model,
-      });
-      mocks.assetEdit.getAll.mockResolvedValue([]);
-      mocks.assetEdit.replaceAll.mockResolvedValue(persistedEdits);
-      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
-      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+    it.each(['X-T5', 'X100VI'])(
+      'queues a revisioned Fuji development job for an online %s RAF',
+      async (model) => {
+        const asset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
+          .exif({ make: 'FUJIFILM', model })
+          .build();
+        const edit = { action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters } as const;
+        const persistedEdits = [{ id: newUuid(), ...edit }];
+        mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+        mocks.asset.getForEdit.mockResolvedValue({
+          type: asset.type,
+          livePhotoVideoId: asset.livePhotoVideoId,
+          originalPath: asset.originalPath,
+          originalFileName: asset.originalFileName,
+          isOffline: false,
+          exifImageWidth: asset.exifInfo.exifImageWidth,
+          exifImageHeight: asset.exifInfo.exifImageHeight,
+          orientation: asset.exifInfo.orientation,
+          projectionType: asset.exifInfo.projectionType,
+          make: asset.exifInfo.make,
+          model: asset.exifInfo.model,
+        });
+        mocks.assetEdit.getAll.mockResolvedValue([]);
+        mocks.assetEdit.replaceAll.mockResolvedValue(persistedEdits);
+        process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+        process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
 
-      try {
-        await expect(sut.editAsset(authStub.admin, asset.id, { edits: [edit] })).resolves.toEqual({
-          assetId: asset.id,
-          edits: persistedEdits,
-        });
-        expect(mocks.job.queue).toHaveBeenCalledWith({
-          name: JobName.AssetEditThumbnailGeneration,
-          data: { id: asset.id, revision: getAssetEditRevision(persistedEdits), cleanupFuji: true },
-        });
-      } finally {
-        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
-        delete process.env.IMMICH_FUJI_RENDERER_URL;
-      }
-    });
+        try {
+          await expect(sut.editAsset(authStub.admin, asset.id, { edits: [edit] })).resolves.toEqual({
+            assetId: asset.id,
+            edits: persistedEdits,
+          });
+          expect(mocks.job.queue).toHaveBeenCalledWith({
+            name: JobName.AssetEditThumbnailGeneration,
+            data: { id: asset.id, revision: getAssetEditRevision(persistedEdits), cleanupFuji: true },
+          });
+        } finally {
+          delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+          delete process.env.IMMICH_FUJI_RENDERER_URL;
+        }
+      },
+    );
 
     it('keeps Fuji cleanup enabled when replacing Fuji development with standard edits', async () => {
       const asset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })

@@ -218,7 +218,7 @@ def create_app(config: RendererConfig | None = None) -> FastAPI:
             },
             renderSummary=RenderSummary(
                 processModel=PROCESS_MODEL,
-                cameraModel=str(raw_metadata.get("camera_model", "X-T5")),
+                cameraModel=str(raw_metadata.get("camera_model", "")),
                 fullResolutionDemosaic=True,
                 rawHighlightHeadroomEffective=bool(headroom.get("effective")),
                 multiRawFusionEnabled=bool(multi_raw.get("fusion_enabled")),

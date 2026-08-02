@@ -1,4 +1,4 @@
-"""Full-resolution X-T5 renderer and derivative staging."""
+"""Full-resolution supported-Fujifilm renderer and derivative staging."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ FULL_SIZE_SUBSAMPLING = 0
 EXPECTED_PROFILE_SHA256: Mapping[str, str] = MappingProxyType(
     {
         "dcp/adobe-standard.dcp": "a8eb3c16ddfce3e2a18c76a473fe1c920063244547356cabccf57a60c0aca2dd",
+        "dcp/adobe-standard-x100vi.dcp": "679f6ecb7b03d461f4c3452f6e801300571b9e2780ef74228c60db78c5c9eecc",
         "dcp/acros.dcp": "d312500ffeabdad66ca55b9be2cb599910db5169a0015a32d8d9e8144f2e24d9",
         "dcp/acros-g-filter.dcp": "5cd8eade772ee25aae3d52b14152a26c4e3fa6f0fc799f220eb5e5dd03adaf28",
         "dcp/acros-r-filter.dcp": "ef591b0433765eb301ea6c49ab2d6d88976e45f29f3bacd9b785484d67ed52d6",
@@ -50,6 +51,14 @@ EXPECTED_PROFILE_SHA256: Mapping[str, str] = MappingProxyType(
         "rgb-tables/sepia.rgbtable": "51e2e05bb5cdf3e7625c88323694c2296c83463107517f60cec5594ec4ee1bab",
     }
 )
+
+CAMERA_ADOBE_STANDARD_PROFILES: Mapping[str, str] = MappingProxyType(
+    {
+        "X-T5": "dcp/adobe-standard.dcp",
+        "X100VI": "dcp/adobe-standard-x100vi.dcp",
+    }
+)
+SUPPORTED_CAMERA_MODELS = frozenset(CAMERA_ADOBE_STANDARD_PROFILES)
 
 
 @dataclass(frozen=True)
@@ -252,9 +261,10 @@ def stage_render(
     if profile_slug not in PROFILE_SPECS:
         raise ValueError(f"unsupported profile slug: {profile_slug}")
     metadata = parse_raf_metadata(input_path)
-    if metadata.camera_model != "X-T5":
+    if metadata.camera_model not in SUPPORTED_CAMERA_MODELS:
         raise ValueError(
-            f"only Fujifilm X-T5 RAF files are supported, got {metadata.camera_model!r}"
+            "supported Fujifilm RAF models are X-T5 and X100VI, got "
+            f"{metadata.camera_model!r}"
         )
 
     spec = PROFILE_SPECS[profile_slug]
@@ -296,6 +306,9 @@ def stage_render(
             apply_default_color_noise_reduction=True,
             develop_settings=develop_settings,
             rgb_table_path=rgb_table_path,
+            white_balance_dcp_path=(
+                profile_root / CAMERA_ADOBE_STANDARD_PROFILES[metadata.camera_model]
+            ),
             image_transform=_spatial_transform(spatial_edits),
         )
         _fsync_file(staged_paths["fullSize"])

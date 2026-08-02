@@ -108,12 +108,14 @@ export type FujiRenderResponse = ImageDimensions & {
   };
   renderSummary: {
     processModel: FujiDevelopProcessModel;
-    cameraModel: 'X-T5';
+    cameraModel: 'X-T5' | 'X100VI';
     fullResolutionDemosaic: true;
     rawHighlightHeadroomEffective: boolean;
     multiRawFusionEnabled: boolean;
   };
 };
+
+const supportedFujiCameraModels = new Set(['X-T5', 'X100VI']);
 
 export class FujiRenderSupersededError extends Error {
   constructor() {
@@ -208,7 +210,8 @@ export class MediaRepository {
       !isRenderedFile(result.outputs.thumbnail, request.outputs.thumbnailPath) ||
       !isObject(result.renderSummary) ||
       result.renderSummary.processModel !== FujiDevelopProcessModel.LightroomPv2012IndependentV6 ||
-      result.renderSummary.cameraModel !== 'X-T5' ||
+      (typeof result.renderSummary.cameraModel !== 'string' ||
+        !supportedFujiCameraModels.has(result.renderSummary.cameraModel)) ||
       result.renderSummary.fullResolutionDemosaic !== true ||
       typeof result.renderSummary.rawHighlightHeadroomEffective !== 'boolean' ||
       typeof result.renderSummary.multiRawFusionEnabled !== 'boolean'

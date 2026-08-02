@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Version-gated X-T5 full-sensor LibRaw decoding prototype.
+"""Version-gated Fujifilm 40MP full-sensor LibRaw decoding prototype.
 
 rawpy 0.21 exposes the complete unpacked X-T5 mosaic through ``raw_image``,
 but its postprocessor uses LibRaw's 60,6 visible origin. Camera Raw uses the
@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import struct
 import sys
 from typing import Callable, Dict, Optional, Sequence, Tuple
@@ -58,9 +59,15 @@ from fuji_luts.raf import RAFFormatError, RAFMetadata, parse_raf_metadata
 
 SUPPORTED_LIBRAW_VERSION = (0, 21, 2)
 SUPPORTED_RAWPY_VERSION = "0.21.0"
-SUPPORTED_LIBRAW_LIBRARY_SHA256 = (
-    "d332fd8868ce6accf6822f680257def580be8ca9d5b149750c2e808a7ceb577a"
-)
+SUPPORTED_LIBRAW_LIBRARY_SHA256_BY_MACHINE = {
+    # rawpy 0.21.0 CPython 3.11 manylinux2014 wheels, LibRaw 0.21.2.
+    "x86_64": "d332fd8868ce6accf6822f680257def580be8ca9d5b149750c2e808a7ceb577a",
+    "aarch64": "ca7a0c73812072ff398cea215b721963a49fa34d184e078975a40f2fd27ee534",
+}
+MACHINE_ALIASES = {
+    "amd64": "x86_64",
+    "arm64": "aarch64",
+}
 LIBRAW_XTRANS_FILTERS = 9
 LIBRAW_BITMAP_IMAGE = 2
 LIBRAW_PROPHOTO = 4
@@ -228,6 +235,21 @@ def _validate_public_abi() -> None:
             "installed platform does not match the validated LibRaw ABI: "
             f"expected {expected}, got {actual}"
         )
+
+
+def _supported_libraw_library_sha256(machine: Optional[str] = None) -> str:
+    """Return the pinned wheel-library hash for one validated architecture."""
+
+    reported = (machine or platform.machine()).casefold()
+    normalized = MACHINE_ALIASES.get(reported, reported)
+    try:
+        return SUPPORTED_LIBRAW_LIBRARY_SHA256_BY_MACHINE[normalized]
+    except KeyError as exc:
+        supported = ", ".join(sorted(SUPPORTED_LIBRAW_LIBRARY_SHA256_BY_MACHINE))
+        raise RuntimeError(
+            "full-sensor decoder has not been validated for machine "
+            f"architecture {reported!r}; supported architectures: {supported}"
+        ) from exc
 
 
 def _table_tuple(
@@ -528,11 +550,12 @@ def _load_installed_libraw():
         )
     library_path = candidates[0]
     library_sha256 = hashlib.sha256(library_path.read_bytes()).hexdigest()
-    if library_sha256 != SUPPORTED_LIBRAW_LIBRARY_SHA256:
+    expected_library_sha256 = _supported_libraw_library_sha256()
+    if library_sha256 != expected_library_sha256:
         raise RuntimeError(
             "full-sensor ABI has not been validated for the installed LibRaw "
             f"library hash {library_sha256}; expected "
-            f"{SUPPORTED_LIBRAW_LIBRARY_SHA256}"
+            f"{expected_library_sha256} for {platform.machine()}"
         )
     if rawpy.__version__ != SUPPORTED_RAWPY_VERSION:
         raise RuntimeError(
@@ -639,7 +662,10 @@ def _x_t5_headroom_normalization(source_path: Path) -> Dict[str, object]:
         )
 
 
-def decode_x_t5_full_active(
+SUPPORTED_FULL_SENSOR_CAMERA_MODELS = frozenset({"X-T5", "X100VI"})
+
+
+def decode_fuji_full_active(
     raw_path: Path,
     *,
     half_size: bool = True,
@@ -652,7 +678,7 @@ def decode_x_t5_full_active(
     ] = None,
     preserve_highlight_headroom: bool = False,
 ) -> Tuple[np.ndarray, Dict[str, object]]:
-    """Decode one X-T5 RAF at Camera Raw's full active sensor geometry."""
+    """Decode a validated Fujifilm RAF at Camera Raw's active geometry."""
 
     if (
         white_balance_multipliers is not None
@@ -666,16 +692,16 @@ def decode_x_t5_full_active(
         raise TypeError("preserve_highlight_headroom must be boolean")
     source_path = Path(raw_path).resolve()
     metadata = parse_raf_metadata(source_path)
-    if metadata.camera_model != "X-T5":
+    if metadata.camera_model not in SUPPORTED_FULL_SENSOR_CAMERA_MODELS:
         raise RAFFormatError(
-            f"full-sensor prototype requires an X-T5 RAF, got "
+            "full-sensor decoder supports X-T5 and X100VI RAFs, got "
             f"{metadata.camera_model!r}"
         )
     full_size = metadata.raw_image_full_size
     target_origin = metadata.raw_image_crop_top_left
     target_size = camera_raw_active_size(metadata)
     if full_size is None or target_origin is None:
-        raise RAFFormatError("X-T5 RAF is missing full active geometry")
+        raise RAFFormatError("Fujifilm RAF is missing full active geometry")
     headroom_normalization = (
         _x_t5_headroom_normalization(source_path)
         if preserve_highlight_headroom
@@ -727,9 +753,12 @@ def decode_x_t5_full_active(
         normalized_model = bytes(
             context.contents.idata.normalized_model
         ).split(b"\0", 1)[0].decode("ascii", errors="replace")
-        if identified_model != "X-T5" and normalized_model != "X-T5":
+        if not (
+            {identified_model, normalized_model}
+            & SUPPORTED_FULL_SENSOR_CAMERA_MODELS
+        ):
             raise RAFFormatError(
-                "LibRaw did not identify the source as an X-T5: "
+                "LibRaw did not identify a supported Fujifilm source: "
                 f"model={identified_model!r}, "
                 f"normalized_model={normalized_model!r}"
             )
@@ -816,7 +845,7 @@ def decode_x_t5_full_active(
         scale = 2 if half_size else 1
         if target_size[0] % scale or target_size[1] % scale:
             raise RAFFormatError(
-                "X-T5 active dimensions are not divisible by the requested "
+                "Fujifilm active dimensions are not divisible by the requested "
                 f"decode scale {scale}"
             )
         native_output_size = (
@@ -901,6 +930,10 @@ def decode_x_t5_full_active(
     return rgb, manifest
 
 
+# Compatibility for existing callers and saved notebooks.
+decode_x_t5_full_active = decode_fuji_full_active
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -924,7 +957,7 @@ def main() -> int:
     )
     arguments = parser.parse_args()
 
-    rgb, manifest = decode_x_t5_full_active(
+    rgb, manifest = decode_fuji_full_active(
         arguments.raw,
         half_size=not arguments.full_resolution,
     )

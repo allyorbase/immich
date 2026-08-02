@@ -1,4 +1,9 @@
-from fuji_renderer.engine import EXPECTED_PROFILE_SHA256, PROFILE_SPECS
+from fuji_renderer.engine import (
+    CAMERA_ADOBE_STANDARD_PROFILES,
+    EXPECTED_PROFILE_SHA256,
+    PROFILE_SPECS,
+    SUPPORTED_CAMERA_MODELS,
+)
 
 
 def test_profile_slug_set_is_exact() -> None:
@@ -33,10 +38,16 @@ def test_enhanced_profiles_use_provia_base() -> None:
 
 
 def test_every_runtime_profile_file_has_a_pinned_hash() -> None:
-    required = {"dcp/adobe-standard.dcp"}
+    required = set(CAMERA_ADOBE_STANDARD_PROFILES.values())
     for profile in PROFILE_SPECS.values():
         required.add(profile.dcp)
         if profile.rgb_table:
             required.add(profile.rgb_table)
     assert set(EXPECTED_PROFILE_SHA256) == required
     assert all(len(digest) == 64 for digest in EXPECTED_PROFILE_SHA256.values())
+
+
+def test_supported_cameras_have_distinct_pinned_adobe_standard_profiles() -> None:
+    assert SUPPORTED_CAMERA_MODELS == {"X-T5", "X100VI"}
+    assert set(CAMERA_ADOBE_STANDARD_PROFILES) == SUPPORTED_CAMERA_MODELS
+    assert len(set(CAMERA_ADOBE_STANDARD_PROFILES.values())) == 2

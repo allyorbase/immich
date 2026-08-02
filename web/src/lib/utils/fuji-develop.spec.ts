@@ -5,7 +5,7 @@ import {
   FUJI_DEVELOP_ACTION,
   FUJI_DEVELOP_PROCESS_MODEL,
   isFujiDevelopParameters,
-  isFujiXt5RawAsset,
+  isSupportedFujiRawAsset,
   mergeFujiDevelopEdit,
   type StoredAssetEdit,
 } from './fuji-develop';
@@ -39,7 +39,7 @@ describe('Fuji RAW development utilities', () => {
     expect(merged.every((edit) => edit.id === undefined)).toBe(true);
   });
 
-  it('identifies Fujifilm X-T5 RAF assets', () => {
+  it('identifies supported Fujifilm RAF assets', () => {
     const asset = assetFactory.build({
       originalFileName: 'DXT51946.RAF',
       originalPath: '/photos/DXT51946.RAF',
@@ -47,11 +47,14 @@ describe('Fuji RAW development utilities', () => {
       exifInfo: { make: 'FUJIFILM', model: 'X-T5' },
     });
 
-    expect(isFujiXt5RawAsset(asset)).toBe(true);
-    expect(isFujiXt5RawAsset({ ...asset, originalFileName: 'DXT51946.JPG', originalPath: '/photos/DXT51946.JPG' })).toBe(
+    expect(isSupportedFujiRawAsset(asset)).toBe(true);
+    expect(isSupportedFujiRawAsset({ ...asset, exifInfo: { ...asset.exifInfo, model: 'X100VI' } })).toBe(true);
+    expect(
+      isSupportedFujiRawAsset({ ...asset, originalFileName: 'DXT51946.JPG', originalPath: '/photos/DXT51946.JPG' }),
+    ).toBe(
       false,
     );
-    expect(isFujiXt5RawAsset({ ...asset, exifInfo: { ...asset.exifInfo, model: 'X-T4' } })).toBe(false);
+    expect(isSupportedFujiRawAsset({ ...asset, exifInfo: { ...asset.exifInfo, model: 'X-T4' } })).toBe(false);
     expect(FUJI_DEVELOP_PROCESS_MODEL).toBe('lightroom-pv2012-independent-v6');
   });
 });

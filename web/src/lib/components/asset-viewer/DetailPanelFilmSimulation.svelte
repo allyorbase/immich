@@ -13,7 +13,7 @@
     fujiDevelopSignature,
     getAsShotFujiProfileSlug,
     isFujiDevelopParameters,
-    isFujiXt5RawAsset,
+    isSupportedFujiRawAsset,
     mergeFujiDevelopEdit,
     type FujiDevelopParameters,
     type FujiDevelopSettings,
@@ -61,7 +61,9 @@
   let loadSequence = 0;
   let applySequence = 0;
 
-  let canEdit = $derived(Boolean(developEnabled && asset && isOwner && !asset.isOffline && isFujiXt5RawAsset(asset)));
+  let canEdit = $derived(
+    Boolean(developEnabled && asset && isOwner && !asset.isOffline && isSupportedFujiRawAsset(asset)),
+  );
   let isApplying = $derived(Boolean(asset?.id && activeApply?.assetId === asset.id));
   let selectedGraphic = $derived(getFilmSimulationBySlug(profileSlug));
   let graphic = $derived(canEdit ? selectedGraphic : getFilmSimulationGraphic(filmMode));

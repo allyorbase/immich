@@ -102,8 +102,9 @@ from fuji_luts.lens import (
 )
 from .libraw_full_sensor import (
     LIBRAW_HEADROOM_USER_SATURATION,
+    SUPPORTED_FULL_SENSOR_CAMERA_MODELS,
     _x_t5_headroom_normalization_from_levels,
-    decode_x_t5_full_active,
+    decode_fuji_full_active,
     libraw_flip_orientation,
 )
 
@@ -1696,20 +1697,20 @@ def _raw_highlight_headroom_policy(
     requested: bool,
     camera_model: object,
 ) -> Dict[str, object]:
-    """Summarize requested versus effective X-T5 decoder headroom."""
+    """Summarize requested versus effective full-sensor decoder headroom."""
 
     decoder = _decoder_highlight_headroom_manifest(active_crop)
     effective = bool(
         isinstance(decoder, dict) and decoder.get("enabled") is True
     )
     if effective:
-        reason = "validated_x_t5_libraw_user_sat_enabled"
+        reason = "validated_fuji_40mp_libraw_user_sat_enabled"
     elif not requested:
         reason = "explicit_legacy_opt_out"
-    elif camera_model != "X-T5":
+    elif camera_model not in SUPPORTED_FULL_SENSOR_CAMERA_MODELS:
         reason = "unsupported_camera_model"
     else:
-        reason = "x_t5_decoder_headroom_not_effective"
+        reason = "fuji_40mp_decoder_headroom_not_effective"
     return {
         "requested": requested,
         "effective": effective,
@@ -1851,8 +1852,9 @@ def _decode_raf_linear_prophoto(
     )
 
     camera_model = getattr(raf_metadata, "camera_model", None)
-    preserve_x_t5_headroom = bool(
-        preserve_raw_highlight_headroom and camera_model == "X-T5"
+    preserve_fuji_headroom = bool(
+        preserve_raw_highlight_headroom
+        and camera_model in SUPPORTED_FULL_SENSOR_CAMERA_MODELS
     )
     # The geometry-override decoder intentionally hard-gates its ctypes ABI
     # to the validated Linux rawpy/LibRaw build.  The gallery is also useful
@@ -1860,9 +1862,15 @@ def _decode_raf_linear_prophoto(
     # postprocess path but the private structure layout must not be assumed.
     # Keep the exact full-active path on Linux and use only rawpy's public API
     # elsewhere.
-    portable_x_t5_decode = camera_model == "X-T5" and sys.platform != "linux"
+    portable_fuji_decode = (
+        camera_model in SUPPORTED_FULL_SENSOR_CAMERA_MODELS
+        and sys.platform != "linux"
+    )
 
-    if camera_model == "X-T5" and not portable_x_t5_decode:
+    if (
+        camera_model in SUPPORTED_FULL_SENSOR_CAMERA_MODELS
+        and not portable_fuji_decode
+    ):
         full_sensor_options: Dict[str, object] = {
             "half_size": not full_resolution_demosaic,
         }
@@ -1870,9 +1878,9 @@ def _decode_raf_linear_prophoto(
             full_sensor_options["white_balance_resolver"] = (
                 white_balance_resolver
             )
-        if preserve_x_t5_headroom:
+        if preserve_fuji_headroom:
             full_sensor_options["preserve_highlight_headroom"] = True
-        decoded, decoder_manifest = decode_x_t5_full_active(
+        decoded, decoder_manifest = decode_fuji_full_active(
             raw_path,
             **full_sensor_options,
         )
@@ -1920,7 +1928,7 @@ def _decode_raf_linear_prophoto(
             "uint16_to_linear_scale": 1.0 / 65535.0,
         }
         with rawpy.imread(str(raw_path)) as raw:
-            if portable_x_t5_decode:
+            if portable_fuji_decode:
                 raw_sizes = getattr(raw, "sizes", None)
                 flip_value = getattr(raw_sizes, "flip", None)
                 if flip_value is not None:
@@ -1944,7 +1952,7 @@ def _decode_raf_linear_prophoto(
                         "user_wb": resolved_multipliers,
                     }
                 )
-            if preserve_x_t5_headroom:
+            if preserve_fuji_headroom:
                 portable_headroom_manifest = (
                     _x_t5_headroom_normalization_from_levels(
                         raw.black_level_per_channel,
@@ -1969,7 +1977,7 @@ def _decode_raf_linear_prophoto(
                 decoded,
                 raf_metadata,
             )
-        if portable_x_t5_decode:
+        if portable_fuji_decode:
             if public_libraw_flip is not None:
                 active_crop["orientation"] = libraw_flip_orientation(
                     public_libraw_flip
@@ -2051,15 +2059,15 @@ def _decode_raf_linear_prophoto(
             isinstance(primary_headroom, dict)
             and primary_headroom.get("enabled") is True
         )
-        if preserve_x_t5_headroom and not primary_effective:
+        if preserve_fuji_headroom and not primary_effective:
             raise RuntimeError(
-                "requested X-T5 highlight headroom was not effective on "
+                "requested Fujifilm highlight headroom was not effective on "
                 "M-RAW primary frame 0"
             )
         frame_headroom_policies.append(
             {
                 "frame_index": 0,
-                "requested": preserve_x_t5_headroom,
+                "requested": preserve_fuji_headroom,
                 "effective": primary_effective,
                 "normalization": primary_headroom,
             }
@@ -2124,7 +2132,7 @@ def _decode_raf_linear_prophoto(
                     target_size=target_size,
                     white_balance_resolver=white_balance_resolver,
                     preserve_raw_highlight_headroom=(
-                        preserve_x_t5_headroom
+                        preserve_fuji_headroom
                     ),
                     _allow_multi_raw_fusion=False,
                     _multi_raw_frame_index=frame.frame_index,
@@ -2136,15 +2144,15 @@ def _decode_raf_linear_prophoto(
                     isinstance(auxiliary_headroom, dict)
                     and auxiliary_headroom.get("enabled") is True
                 )
-                if preserve_x_t5_headroom and not auxiliary_effective:
+                if preserve_fuji_headroom and not auxiliary_effective:
                     raise RuntimeError(
-                        "requested X-T5 highlight headroom was not effective "
+                        "requested Fujifilm highlight headroom was not effective "
                         f"on M-RAW auxiliary frame {frame.frame_index}"
                     )
                 frame_headroom_policies.append(
                     {
                         "frame_index": frame.frame_index,
-                        "requested": preserve_x_t5_headroom,
+                        "requested": preserve_fuji_headroom,
                         "effective": auxiliary_effective,
                         "normalization": auxiliary_headroom,
                     }
@@ -2251,6 +2259,7 @@ def render(
     preserve_raw_highlight_headroom: bool = True,
     develop_settings: Optional[DevelopSettings] = None,
     rgb_table_path: Optional[Path] = None,
+    white_balance_dcp_path: Optional[Path] = None,
     image_transform: Optional[Callable[[Image.Image], Image.Image]] = None,
 ) -> dict:
     settings = (
@@ -2276,7 +2285,9 @@ def render(
     white_balance_correction = None
     if settings.has_white_balance_adjustment:
         white_balance_profile = DCPProfile.from_file(
-            dcp_path.parent / "adobe-standard.dcp"
+            white_balance_dcp_path
+            if white_balance_dcp_path is not None
+            else dcp_path.parent / "adobe-standard.dcp"
         )
 
         def white_balance_resolver(camera_multipliers):
