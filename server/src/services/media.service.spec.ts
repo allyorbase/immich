@@ -7,6 +7,7 @@ import {
   FujiDevelopParameters,
   FujiDevelopProcessModel,
   FujiProfileSlug,
+  type PersistedAssetEditActionItem,
 } from 'src/dtos/editing.dto';
 import {
   AssetFileType,
@@ -428,16 +429,12 @@ describe(MediaService.name, () => {
         .exif()
         .edit({ action: AssetEditAction.Rotate, parameters: { angle: 90 } })
         .build();
-      const standardEdits = [
-        { id: newUuid(), action: AssetEditAction.Rotate, parameters: { angle: 90 } },
-      ] as const;
+      const standardEdits = [{ id: newUuid(), action: AssetEditAction.Rotate, parameters: { angle: 90 } }] as const;
       const newerFujiEdits = [
         { id: newUuid(), action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters },
       ] as const;
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.assetEdit.getAll
-        .mockResolvedValueOnce([...standardEdits])
-        .mockResolvedValueOnce([...newerFujiEdits]);
+      mocks.assetEdit.getAll.mockResolvedValueOnce([...standardEdits]).mockResolvedValueOnce([...newerFujiEdits]);
 
       await expect(sut.handleGenerateThumbnails({ id: asset.id })).resolves.toBe(JobStatus.Success);
 
@@ -1417,6 +1414,7 @@ describe(MediaService.name, () => {
         ),
       );
       mocks.media.getImageMetadata.mockResolvedValue({ width: 100, height: 100, isTransparent: false });
+      mocks.storage.stat.mockResolvedValue({ size: 12_345 } as never);
     });
 
     it('should skip videos', async () => {
@@ -1468,33 +1466,35 @@ describe(MediaService.name, () => {
       const revision = getAssetEditRevision(asset.edits);
       mocks.assetEdit.getAll.mockResolvedValue(asset.edits);
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.renderFujiRaw.mockImplementation(async (request) => ({
-        outputPath: request.outputs.fullSizePath,
-        profileSlug: request.profileSlug,
-        renderRevision: request.renderRevision,
-        rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
-        rendererRelease: 'film-simulation-baseline-v2',
-        width: 100,
-        height: 200,
-        outputs: {
-          fullSize: { path: request.outputs.fullSizePath, width: 100, height: 200 },
-          preview: { path: request.outputs.previewPath, width: 100, height: 200 },
-          thumbnail: { path: request.outputs.thumbnailPath, width: 100, height: 200 },
-        },
-        renderSummary: {
-          processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
-          cameraModel: 'X-T5',
-          fullResolutionDemosaic: true,
-          rawHighlightHeadroomEffective: true,
-          multiRawFusionEnabled: false,
-        },
-      }));
+      mocks.media.renderFujiRaw.mockImplementation((request) =>
+        Promise.resolve({
+          outputPath: request.outputs.fullSizePath,
+          profileSlug: request.profileSlug,
+          renderRevision: request.renderRevision,
+          rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+          rendererRelease: 'film-simulation-baseline-v2',
+          width: 100,
+          height: 200,
+          outputs: {
+            fullSize: { path: request.outputs.fullSizePath, width: 100, height: 200 },
+            preview: { path: request.outputs.previewPath, width: 100, height: 200 },
+            thumbnail: { path: request.outputs.thumbnailPath, width: 100, height: 200 },
+          },
+          renderSummary: {
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            cameraModel: 'X-T5',
+            fullResolutionDemosaic: true,
+            rawHighlightHeadroomEffective: true,
+            multiRawFusionEnabled: false,
+          },
+        }),
+      );
       const thumbhash = factory.buffer();
       mocks.media.generateThumbhash.mockResolvedValue(thumbhash);
 
-      await expect(
-        sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision, cleanupFuji: true }),
-      ).resolves.toBe(JobStatus.Success);
+      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision, cleanupFuji: true })).resolves.toBe(
+        JobStatus.Success,
+      );
 
       expect(mocks.media.renderFujiRaw).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1532,6 +1532,315 @@ describe(MediaService.name, () => {
       );
     });
 
+    it('publishes a staged Fuji render as a dedicated edit JPEG while reading pixels from the RAW', async () => {
+      const sourceAsset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
+        .exif({ make: 'FUJIFILM', model: 'X-T5' })
+        .build();
+      const editAssetId = newUuid();
+      const stackId = newUuid();
+      const pendingEdits: PersistedAssetEditActionItem[] = [
+        { id: newUuid(), action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters },
+        { id: newUuid(), action: AssetEditAction.Rotate, parameters: { angle: 90 } },
+      ];
+      const revision = getAssetEditRevision(pendingEdits);
+      const request = {
+        sourceAssetId: sourceAsset.id,
+        editAssetId,
+        pendingEdits,
+        requestedRevision: revision,
+        publishedRevision: null,
+        status: 'pending' as const,
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      mocks.asset.getCurrentFujiEditRequest.mockResolvedValue(request);
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(sourceAsset));
+      mocks.media.renderFujiRaw.mockImplementation((renderRequest) =>
+        Promise.resolve({
+          outputPath: renderRequest.outputs.fullSizePath,
+          profileSlug: renderRequest.profileSlug,
+          renderRevision: renderRequest.renderRevision,
+          rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+          rendererRelease: 'film-simulation-baseline-v2',
+          width: 100,
+          height: 200,
+          outputs: {
+            fullSize: { path: renderRequest.outputs.fullSizePath, width: 100, height: 200 },
+            preview: { path: renderRequest.outputs.previewPath, width: 100, height: 200 },
+            thumbnail: { path: renderRequest.outputs.thumbnailPath, width: 100, height: 200 },
+          },
+          renderSummary: {
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            cameraModel: 'X-T5',
+            fullResolutionDemosaic: true,
+            rawHighlightHeadroomEffective: true,
+            multiRawFusionEnabled: false,
+          },
+        }),
+      );
+      const thumbhash = factory.buffer();
+      const checksum = factory.buffer();
+      mocks.media.generateThumbhash.mockResolvedValue(thumbhash);
+      mocks.crypto.hashFile.mockResolvedValue(checksum);
+      mocks.asset.publishFujiEditIfCurrent.mockResolvedValue({
+        committed: true,
+        standardPathsToDelete: [],
+        fujiCleanupPending: false,
+        stackId,
+        stackCreated: true,
+        ownerId: sourceAsset.ownerId,
+      });
+
+      await expect(
+        sut.handleAssetEditThumbnailGeneration({
+          id: editAssetId,
+          fujiSourceId: sourceAsset.id,
+          revision,
+          cleanupFuji: true,
+        }),
+      ).resolves.toBe(JobStatus.Success);
+
+      expect(mocks.asset.getCurrentFujiEditRequest).toHaveBeenCalledWith({
+        editAssetId,
+        sourceAssetId: sourceAsset.id,
+        requestedRevision: revision,
+      });
+      expect(mocks.assetJob.getForGenerateThumbnailJob).toHaveBeenCalledWith(sourceAsset.id);
+      expect(mocks.media.renderFujiRaw).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputPath: sourceAsset.originalPath,
+          profileSlug: FujiProfileSlug.NostalgicNeg,
+          renderRevision: revision,
+          spatialEdits: [{ action: AssetEditAction.Rotate, parameters: { angle: 90 } }],
+          outputs: {
+            fullSizePath: expect.stringContaining(editAssetId),
+            previewPath: expect.stringContaining(editAssetId),
+            thumbnailPath: expect.stringContaining(editAssetId),
+          },
+        }),
+      );
+      expect(mocks.asset.reserveFujiRenderOutputs).toHaveBeenCalledWith(
+        editAssetId,
+        expect.arrayContaining([expect.stringContaining(editAssetId)]),
+        expect.any(Date),
+      );
+      expect(mocks.asset.publishFujiEditIfCurrent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sourceAssetId: sourceAsset.id,
+          editAssetId,
+          expectedRevision: revision,
+          originalFileName: 'DXT00001.fuji-edit.jpg',
+          checksum,
+          fileSizeInByte: 12_345,
+          thumbhash,
+          width: 100,
+          height: 200,
+          files: expect.arrayContaining([
+            expect.objectContaining({ assetId: editAssetId, type: AssetFileType.FullSize, isEdited: true }),
+            expect.objectContaining({ assetId: editAssetId, type: AssetFileType.Preview, isEdited: true }),
+            expect.objectContaining({ assetId: editAssetId, type: AssetFileType.Thumbnail, isEdited: true }),
+          ]),
+        }),
+      );
+      expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+      expect(mocks.asset.commitEditedFilesIfCurrent).not.toHaveBeenCalled();
+      expect(mocks.event.emit).toHaveBeenCalledWith('StackCreate', {
+        stackId,
+        userId: sourceAsset.ownerId,
+      });
+    });
+
+    it('still reports success when immediate cleanup scheduling fails after Fuji publication', async () => {
+      const sourceAsset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
+        .exif({ make: 'FUJIFILM', model: 'X-T5' })
+        .build();
+      const editAssetId = newUuid();
+      const stackId = newUuid();
+      const pendingEdits: PersistedAssetEditActionItem[] = [
+        { id: newUuid(), action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters },
+      ];
+      const revision = getAssetEditRevision(pendingEdits);
+      mocks.asset.getCurrentFujiEditRequest.mockResolvedValue({
+        sourceAssetId: sourceAsset.id,
+        editAssetId,
+        pendingEdits,
+        requestedRevision: revision,
+        publishedRevision: 'a'.repeat(64),
+        status: 'pending',
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(sourceAsset));
+      mocks.media.renderFujiRaw.mockImplementation((request) =>
+        Promise.resolve({
+          outputPath: request.outputs.fullSizePath,
+          profileSlug: request.profileSlug,
+          renderRevision: request.renderRevision,
+          rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+          rendererRelease: 'film-simulation-baseline-v2',
+          width: 100,
+          height: 100,
+          outputs: {
+            fullSize: { path: request.outputs.fullSizePath, width: 100, height: 100 },
+            preview: { path: request.outputs.previewPath, width: 100, height: 100 },
+            thumbnail: { path: request.outputs.thumbnailPath, width: 100, height: 100 },
+          },
+          renderSummary: {
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            cameraModel: 'X-T5',
+            fullResolutionDemosaic: true,
+            rawHighlightHeadroomEffective: true,
+            multiRawFusionEnabled: false,
+          },
+        }),
+      );
+      mocks.media.generateThumbhash.mockResolvedValue(factory.buffer());
+      mocks.crypto.hashFile.mockResolvedValue(factory.buffer());
+      mocks.asset.publishFujiEditIfCurrent.mockResolvedValue({
+        committed: true,
+        standardPathsToDelete: [],
+        fujiCleanupPending: true,
+        stackId,
+        stackCreated: false,
+        ownerId: sourceAsset.ownerId,
+      });
+      mocks.job.queueAll.mockRejectedValueOnce(new Error('redis unavailable'));
+
+      await expect(
+        sut.handleAssetEditThumbnailGeneration({ id: editAssetId, fujiSourceId: sourceAsset.id, revision }),
+      ).resolves.toBe(JobStatus.Success);
+
+      expect(mocks.job.queueAll).toHaveBeenCalledWith([{ name: JobName.FujiFileCleanup, data: {} }]);
+      expect(mocks.event.emit).toHaveBeenCalledWith('StackUpdate', {
+        stackId,
+        userId: sourceAsset.ownerId,
+      });
+    });
+
+    it('leaves the published Fuji JPEG and recipe untouched when a staged rerender fails', async () => {
+      const sourceAsset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
+        .exif({ make: 'FUJIFILM', model: 'X-T5' })
+        .build();
+      const editAssetId = newUuid();
+      const publishedRevision = getAssetEditRevision([{ id: newUuid() }]);
+      const pendingEdits: PersistedAssetEditActionItem[] = [
+        {
+          id: newUuid(),
+          action: AssetEditAction.FujiDevelop,
+          parameters: { ...fujiDevelopParameters, profileSlug: FujiProfileSlug.RealaAceV2 },
+        },
+      ];
+      const requestedRevision = getAssetEditRevision(pendingEdits);
+      mocks.asset.getCurrentFujiEditRequest.mockResolvedValue({
+        sourceAssetId: sourceAsset.id,
+        editAssetId,
+        pendingEdits,
+        requestedRevision,
+        publishedRevision,
+        status: 'pending',
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(sourceAsset));
+      mocks.media.renderFujiRaw.mockRejectedValue(new Error('renderer unavailable'));
+
+      await expect(
+        sut.handleAssetEditThumbnailGeneration({
+          id: editAssetId,
+          fujiSourceId: sourceAsset.id,
+          revision: requestedRevision,
+        }),
+      ).rejects.toThrow('renderer unavailable');
+
+      expect(mocks.asset.reserveFujiRenderOutputs).toHaveBeenCalledWith(
+        editAssetId,
+        expect.any(Array),
+        expect.any(Date),
+      );
+      expect(mocks.asset.publishFujiEditIfCurrent).not.toHaveBeenCalled();
+      expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+      expect(mocks.asset.commitEditedFilesIfCurrent).not.toHaveBeenCalled();
+      expect(mocks.event.emit).not.toHaveBeenCalledWith('StackCreate', expect.anything());
+      expect(mocks.event.emit).not.toHaveBeenCalledWith('StackUpdate', expect.anything());
+    });
+
+    it('discards a Fuji render when publication loses the request revision race', async () => {
+      const sourceAsset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
+        .exif({ make: 'FUJIFILM', model: 'X-T5' })
+        .build();
+      const editAssetId = newUuid();
+      const pendingEdits: PersistedAssetEditActionItem[] = [
+        { id: newUuid(), action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters },
+      ];
+      const revision = getAssetEditRevision(pendingEdits);
+      const request = {
+        sourceAssetId: sourceAsset.id,
+        editAssetId,
+        pendingEdits,
+        requestedRevision: revision,
+        publishedRevision: null,
+        status: 'pending' as const,
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      mocks.asset.getCurrentFujiEditRequest
+        .mockResolvedValueOnce(request)
+        .mockResolvedValueOnce(request)
+        .mockResolvedValueOnce(undefined);
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(sourceAsset));
+      mocks.media.renderFujiRaw.mockImplementation((renderRequest) =>
+        Promise.resolve({
+          outputPath: renderRequest.outputs.fullSizePath,
+          profileSlug: renderRequest.profileSlug,
+          renderRevision: renderRequest.renderRevision,
+          rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+          rendererRelease: 'film-simulation-baseline-v2',
+          width: 100,
+          height: 100,
+          outputs: {
+            fullSize: { path: renderRequest.outputs.fullSizePath, width: 100, height: 100 },
+            preview: { path: renderRequest.outputs.previewPath, width: 100, height: 100 },
+            thumbnail: { path: renderRequest.outputs.thumbnailPath, width: 100, height: 100 },
+          },
+          renderSummary: {
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            cameraModel: 'X-T5',
+            fullResolutionDemosaic: true,
+            rawHighlightHeadroomEffective: true,
+            multiRawFusionEnabled: false,
+          },
+        }),
+      );
+      mocks.media.generateThumbhash.mockResolvedValue(factory.buffer());
+      mocks.crypto.hashFile.mockResolvedValue(factory.buffer());
+      mocks.asset.publishFujiEditIfCurrent.mockResolvedValue({
+        committed: false,
+        standardPathsToDelete: [],
+        fujiCleanupPending: true,
+      });
+
+      await expect(
+        sut.handleAssetEditThumbnailGeneration({ id: editAssetId, fujiSourceId: sourceAsset.id, revision }),
+      ).resolves.toBe(JobStatus.Skipped);
+
+      expect(mocks.asset.publishFujiEditIfCurrent).toHaveBeenCalledWith(
+        expect.objectContaining({ sourceAssetId: sourceAsset.id, editAssetId, expectedRevision: revision }),
+      );
+      expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+      expect(mocks.asset.commitEditedFilesIfCurrent).not.toHaveBeenCalled();
+      expect(mocks.job.queueAll).toHaveBeenCalledWith([{ name: JobName.FujiFileCleanup, data: {} }]);
+      expect(mocks.event.emit).not.toHaveBeenCalledWith('StackCreate', expect.anything());
+      expect(mocks.event.emit).not.toHaveBeenCalledWith('StackUpdate', expect.anything());
+    });
+
     it('does not register a Fuji render whose edit revision changed while rendering', async () => {
       const asset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
         .exif({ make: 'FUJIFILM', model: 'X-T5' })
@@ -1544,27 +1853,29 @@ describe(MediaService.name, () => {
         .mockResolvedValueOnce(asset.edits)
         .mockResolvedValueOnce(newerEdits);
       mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(asset));
-      mocks.media.renderFujiRaw.mockImplementation(async (request) => ({
-        outputPath: request.outputs.fullSizePath,
-        profileSlug: request.profileSlug,
-        renderRevision: request.renderRevision,
-        rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
-        rendererRelease: 'film-simulation-baseline-v2',
-        width: 100,
-        height: 100,
-        outputs: {
-          fullSize: { path: request.outputs.fullSizePath, width: 100, height: 100 },
-          preview: { path: request.outputs.previewPath, width: 100, height: 100 },
-          thumbnail: { path: request.outputs.thumbnailPath, width: 100, height: 100 },
-        },
-        renderSummary: {
-          processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
-          cameraModel: 'X-T5',
-          fullResolutionDemosaic: true,
-          rawHighlightHeadroomEffective: true,
-          multiRawFusionEnabled: false,
-        },
-      }));
+      mocks.media.renderFujiRaw.mockImplementation((request) =>
+        Promise.resolve({
+          outputPath: request.outputs.fullSizePath,
+          profileSlug: request.profileSlug,
+          renderRevision: request.renderRevision,
+          rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+          rendererRelease: 'film-simulation-baseline-v2',
+          width: 100,
+          height: 100,
+          outputs: {
+            fullSize: { path: request.outputs.fullSizePath, width: 100, height: 100 },
+            preview: { path: request.outputs.previewPath, width: 100, height: 100 },
+            thumbnail: { path: request.outputs.thumbnailPath, width: 100, height: 100 },
+          },
+          renderSummary: {
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            cameraModel: 'X-T5',
+            fullResolutionDemosaic: true,
+            rawHighlightHeadroomEffective: true,
+            multiRawFusionEnabled: false,
+          },
+        }),
+      );
       mocks.asset.commitEditedFilesIfCurrent.mockResolvedValue({
         committed: false,
         standardPathsToDelete: [],
@@ -1572,13 +1883,9 @@ describe(MediaService.name, () => {
       });
       mocks.media.generateThumbhash.mockResolvedValue(factory.buffer());
 
-      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision })).resolves.toBe(
-        JobStatus.Skipped,
-      );
+      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision })).resolves.toBe(JobStatus.Skipped);
       expect(mocks.asset.commitEditedFilesIfCurrent).toHaveBeenCalled();
-      expect(mocks.job.queueAll).toHaveBeenCalledWith([
-        { name: JobName.FujiFileCleanup, data: {} },
-      ]);
+      expect(mocks.job.queueAll).toHaveBeenCalledWith([{ name: JobName.FujiFileCleanup, data: {} }]);
     });
 
     it('fails when derivative publication is refused for the current edit revision', async () => {
@@ -1592,9 +1899,7 @@ describe(MediaService.name, () => {
         fujiCleanupPending: false,
       });
 
-      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision })).resolves.toBe(
-        JobStatus.Failed,
-      );
+      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision })).resolves.toBe(JobStatus.Failed);
     });
 
     it('recognizes and cleans up Fuji-specific derivative paths without a job ownership hint', async () => {
@@ -1626,9 +1931,7 @@ describe(MediaService.name, () => {
       });
       const revision = getAssetEditRevision([]);
 
-      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision })).resolves.toBe(
-        JobStatus.Success,
-      );
+      await expect(sut.handleAssetEditThumbnailGeneration({ id: asset.id, revision })).resolves.toBe(JobStatus.Success);
 
       expect(mocks.asset.commitEditedFilesIfCurrent).toHaveBeenCalledWith(
         expect.objectContaining({ assetId: asset.id, expectedEditIds: [], files: [] }),

@@ -2,6 +2,7 @@ import { assetFactory } from '@test-data/factories/asset-factory';
 import {
   createFujiDevelopParameters,
   defaultFujiDevelopSettings,
+  findFujiDevelopSourceAsset,
   FUJI_DEVELOP_ACTION,
   FUJI_DEVELOP_PROCESS_MODEL,
   isFujiDevelopParameters,
@@ -51,10 +52,25 @@ describe('Fuji RAW development utilities', () => {
     expect(isSupportedFujiRawAsset({ ...asset, exifInfo: { ...asset.exifInfo, model: 'X100VI' } })).toBe(true);
     expect(
       isSupportedFujiRawAsset({ ...asset, originalFileName: 'DXT51946.JPG', originalPath: '/photos/DXT51946.JPG' }),
-    ).toBe(
-      false,
-    );
+    ).toBe(false);
     expect(isSupportedFujiRawAsset({ ...asset, exifInfo: { ...asset.exifInfo, model: 'X-T4' } })).toBe(false);
     expect(FUJI_DEVELOP_PROCESS_MODEL).toBe('lightroom-pv2012-independent-v6');
+  });
+
+  it('resolves the only supported RAW in a stack without guessing between multiple RAWs', () => {
+    const raw = assetFactory.build({
+      id: 'raw-id',
+      originalFileName: 'DXT51946.RAF',
+      originalPath: '/photos/DXT51946.RAF',
+      exifInfo: { make: 'FUJIFILM', model: 'X-T5' },
+    });
+    const jpeg = assetFactory.build({ id: 'jpeg-id', originalFileName: 'DXT51946-edit.jpg' });
+    const stack = { id: 'stack-id', primaryAssetId: raw.id, assets: [raw, jpeg] };
+
+    expect(findFujiDevelopSourceAsset(jpeg, stack)).toEqual(raw);
+    expect(findFujiDevelopSourceAsset(raw, stack)).toEqual(raw);
+
+    const secondRaw = { ...raw, id: 'second-raw-id' };
+    expect(findFujiDevelopSourceAsset(jpeg, { ...stack, assets: [raw, secondRaw, jpeg] })).toBeUndefined();
   });
 });

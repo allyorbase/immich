@@ -91,9 +91,12 @@ export class JobService extends BaseService {
       await this.eventRepository.emit('JobSuccess', { job, response });
       if (response && typeof response === 'string' && [JobStatus.Success, JobStatus.Skipped].includes(response)) {
         await this.onDone(job);
+      } else if (response === JobStatus.Failed) {
+        await this.onFailed(job);
       }
     } catch (error: Error | any) {
       await this.eventRepository.emit('JobError', { job, error });
+      await this.onFailed(job);
       // Most Immich handlers historically report failures without asking
       // BullMQ to retry. Fuji cleanup is backed by a durable DB outbox and is
       // intentionally different: preserving the thrown error activates its
@@ -103,6 +106,47 @@ export class JobService extends BaseService {
       }
     } finally {
       await this.eventRepository.emit('JobComplete', queueName, job);
+    }
+  }
+
+  private async onFailed(item: JobItem) {
+    if (item.name !== JobName.AssetEditThumbnailGeneration) {
+      return;
+    }
+
+    if (item.data.fujiSourceId && item.data.revision) {
+      const request = await this.assetRepository.markFujiEditFailedIfCurrent({
+        editAssetId: item.data.id,
+        requestedRevision: item.data.revision,
+        errorCode: 'render_failed',
+      });
+      if (!request) {
+        return;
+      }
+
+      const sourceAsset = await this.assetRepository.getById(item.data.fujiSourceId);
+      if (!sourceAsset) {
+        return;
+      }
+      this.websocketRepository.clientSend('AssetEditFailedV1', sourceAsset.ownerId, {
+        assetId: item.data.id,
+        sourceAssetId: item.data.fujiSourceId,
+        edit: (request.pendingEdits ?? []).map((edit, sequence) => ({
+          ...edit,
+          assetId: item.data.id,
+          sequence,
+        })),
+      });
+      return;
+    }
+
+    const asset = await this.assetRepository.getById(item.data.id);
+    const edits = await this.assetEditRepository.getWithSyncInfo(item.data.id);
+    if (asset && (!item.data.revision || getAssetEditRevision(edits) === item.data.revision)) {
+      this.websocketRepository.clientSend('AssetEditFailedV1', asset.ownerId, {
+        assetId: asset.id,
+        edit: edits,
+      });
     }
   }
 
@@ -141,6 +185,17 @@ export class JobService extends BaseService {
       }
 
       case JobName.AssetEditThumbnailGeneration: {
+        if (item.data.fujiSourceId && item.data.revision) {
+          const publication = await this.assetRepository.getFujiEditByEditAssetId(item.data.id);
+          if (
+            publication?.sourceAssetId !== item.data.fujiSourceId ||
+            publication.status !== 'ready' ||
+            publication.publishedRevision !== item.data.revision
+          ) {
+            break;
+          }
+        }
+
         const asset = await this.assetRepository.getById(item.data.id);
         const edits = await this.assetEditRepository.getWithSyncInfo(item.data.id);
 
@@ -173,6 +228,7 @@ export class JobService extends BaseService {
               isEdited: asset.isEdited,
             },
             edit: edits,
+            ...(item.data.fujiSourceId && { sourceAssetId: item.data.fujiSourceId }),
           });
         }
 

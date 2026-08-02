@@ -1,10 +1,6 @@
+import type { AssetResponseDto, StackResponseDto } from '@immich/sdk';
 import { getFilenameExtension } from '$lib/utils/asset-utils';
-import type { AssetResponseDto } from '@immich/sdk';
-import {
-  getFilmSimulationGraphic,
-  isFujiFilmSimulationSlug,
-  type FujiFilmSimulationSlug,
-} from './film-simulation';
+import { getFilmSimulationGraphic, isFujiFilmSimulationSlug, type FujiFilmSimulationSlug } from './film-simulation';
 
 export const FUJI_DEVELOP_ACTION = 'fuji_develop' as const;
 export const FUJI_DEVELOP_PROCESS_MODEL = 'lightroom-pv2012-independent-v6' as const;
@@ -37,6 +33,11 @@ export type StoredAssetEdit = {
 export type FujiDevelopEdit = StoredAssetEdit & {
   action: typeof FUJI_DEVELOP_ACTION;
   parameters: FujiDevelopParameters;
+};
+
+export type FujiDevelopedAsset = {
+  sourceAssetId: string;
+  editAssetId: string;
 };
 
 export const FUJI_DEVELOP_CONTROL_CONFIG = {
@@ -74,10 +75,7 @@ export const isFujiDevelopParameters = (value: unknown): value is FujiDevelopPar
   }
 
   const parameters = value as Record<string, unknown>;
-  if (
-    !isFujiFilmSimulationSlug(parameters.profileSlug) ||
-    parameters.processModel !== FUJI_DEVELOP_PROCESS_MODEL
-  ) {
+  if (!isFujiFilmSimulationSlug(parameters.profileSlug) || parameters.processModel !== FUJI_DEVELOP_PROCESS_MODEL) {
     return false;
   }
 
@@ -164,4 +162,22 @@ export const isSupportedFujiRawAsset = (asset: AssetResponseDto): boolean => {
   const make = asset.exifInfo?.make?.trim().toUpperCase();
   const model = asset.exifInfo?.model?.trim().toUpperCase();
   return extension === 'raf' && make === 'FUJIFILM' && (model === 'X-T5' || model === 'X100VI');
+};
+
+/**
+ * Resolve the RAW that owns the Fuji recipe shown for the selected stack item.
+ * A selected RAW is unambiguous. For another stack member, only infer the
+ * source when the stack contains exactly one supported RAW; choosing the first
+ * of multiple RAWs could silently edit the wrong photograph.
+ */
+export const findFujiDevelopSourceAsset = (
+  asset: AssetResponseDto,
+  stack?: StackResponseDto | null,
+): AssetResponseDto | undefined => {
+  if (isSupportedFujiRawAsset(asset)) {
+    return asset;
+  }
+
+  const sources = stack?.assets.filter(isSupportedFujiRawAsset) ?? [];
+  return sources.length === 1 ? sources[0] : undefined;
 };

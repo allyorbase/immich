@@ -47,7 +47,8 @@ export interface ClientEventMap {
 
   AssetUploadReadyV2: [{ asset: SyncAssetV2; exif: SyncAssetExifV1 }];
   AppRestartV1: [AppRestartEvent];
-  AssetEditReadyV2: [{ asset: SyncAssetV2; edit: SyncAssetEditV1[] }];
+  AssetEditReadyV2: [{ asset: SyncAssetV2; edit: SyncAssetEditV1[]; sourceAssetId?: string }];
+  AssetEditFailedV1: [{ assetId: string; edit: SyncAssetEditV1[]; sourceAssetId?: string }];
 }
 
 export type AuthFn = (client: Socket) => Promise<AuthDto>;

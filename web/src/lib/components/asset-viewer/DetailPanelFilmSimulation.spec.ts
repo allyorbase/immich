@@ -1,7 +1,14 @@
+import { AssetEditAction, editAsset, getAssetEdits, type AssetEditActionItemResponseDto } from '@immich/sdk';
 import { fireEvent, render, waitFor } from '@testing-library/svelte';
-import { editAsset, getAssetEdits, getAssetInfo } from '@immich/sdk';
+import { init, register, waitLocale } from 'svelte-i18n';
+import { createFujiDevelopParameters, defaultFujiDevelopSettings } from '$lib/utils/fuji-develop';
 import { assetFactory } from '@test-data/factories/asset-factory';
 import DetailPanelFilmSimulation from './DetailPanelFilmSimulation.svelte';
+
+const websocketMock = vi.hoisted(() => ({
+  ready: undefined as unknown,
+  failed: undefined as unknown,
+}));
 
 vi.mock('@immich/sdk', async (importOriginal) => {
   const original = await importOriginal<typeof import('@immich/sdk')>();
@@ -9,24 +16,65 @@ vi.mock('@immich/sdk', async (importOriginal) => {
     ...original,
     editAsset: vi.fn(),
     getAssetEdits: vi.fn(),
-    getAssetInfo: vi.fn(),
   };
 });
 
 vi.mock('$lib/stores/websocket', () => ({
-  waitForWebsocketEvent: vi.fn().mockResolvedValue([
-    {
-      asset: { id: 'asset-id', thumbhash: 'rendered-thumbhash', width: 7728, height: 5152, isEdited: true },
-      edit: [],
-    },
-  ]),
+  waitForWebsocketEvent: vi.fn((event: string, predicate?: (value: never) => boolean) => {
+    const value = event === 'AssetEditReadyV2' ? websocketMock.ready : websocketMock.failed;
+    if (value && predicate?.(value as never)) {
+      return Promise.resolve([value]);
+    }
+    return new Promise(() => undefined);
+  }),
 }));
 
+const rawAsset = (id = 'raw-id', filmMode = 'Classic Chrome') =>
+  assetFactory.build({
+    id,
+    originalFileName: `${id}.RAF`,
+    originalPath: `/photos/${id}.RAF`,
+    isOffline: false,
+    exifInfo: { make: 'FUJIFILM', model: 'X-T5', filmMode },
+  });
+
+const editAction = (
+  profileSlug: Parameters<typeof createFujiDevelopParameters>[0],
+): AssetEditActionItemResponseDto => ({
+  id: 'fuji-edit-action-id',
+  action: AssetEditAction.FujiDevelop,
+  parameters: createFujiDevelopParameters(
+    profileSlug,
+    defaultFujiDevelopSettings(),
+  ) as unknown as AssetEditActionItemResponseDto['parameters'],
+});
+
+const setReadyEvent = (
+  sourceAssetId: string,
+  editAssetId: string,
+  profileSlug: Parameters<typeof createFujiDevelopParameters>[0] = 'velvia-vivid',
+) => {
+  websocketMock.ready = {
+    sourceAssetId,
+    asset: { id: editAssetId, thumbhash: 'rendered-thumbhash', width: 7728, height: 5152, isEdited: true },
+    edit: [editAction(profileSlug)],
+  };
+};
+
 describe('DetailPanelFilmSimulation', () => {
+  beforeAll(async () => {
+    await init({ fallbackLocale: 'en-US' });
+    register('en-US', () => import('$i18n/en.json'));
+    await waitLocale('en-US');
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getAssetEdits).mockResolvedValue({ assetId: 'asset-id', edits: [] });
-    vi.mocked(editAsset).mockResolvedValue({ assetId: 'asset-id', edits: [] });
+    websocketMock.ready = undefined;
+    websocketMock.failed = undefined;
+    vi.mocked(getAssetEdits).mockImplementation(({ id }) => Promise.resolve({ assetId: id, edits: [] }));
+    vi.mocked(editAsset).mockResolvedValue({ assetId: 'edit-id', edits: [editAction('velvia-vivid')] });
+    setReadyEvent('raw-id', 'edit-id');
   });
 
   it('renders Classic Chrome as a code-native vector banner', () => {
@@ -68,20 +116,15 @@ describe('DetailPanelFilmSimulation', () => {
 
   it('falls back to a text badge for an unknown film simulation', () => {
     const { getByText } = render(DetailPanelFilmSimulation, { filmMode: 'Future Film Mode' });
-
     expect(getByText('Future Film Mode')).toBeTruthy();
   });
 
   it('keeps the EXIF banner read-only for viewers who cannot edit the asset', () => {
-    const asset = assetFactory.build({
-      originalFileName: 'DXT51946.RAF',
-      originalPath: '/photos/DXT51946.RAF',
-      isOffline: false,
-      exifInfo: { make: 'FUJIFILM', model: 'X-T5', filmMode: 'Nostalgic Neg.' },
-    });
+    const raw = rawAsset('raw-id', 'Nostalgic Neg.');
     const { queryByTestId } = render(DetailPanelFilmSimulation, {
       filmMode: 'Nostalgic Neg.',
-      asset,
+      asset: raw,
+      sourceAsset: raw,
       isOwner: false,
     });
 
@@ -89,19 +132,39 @@ describe('DetailPanelFilmSimulation', () => {
     expect(getAssetEdits).not.toHaveBeenCalled();
   });
 
-  it('immediately applies a selected simulation while retaining the level editor', async () => {
-    const asset = assetFactory.build({
-      id: 'asset-id',
-      originalFileName: 'DXT51946.RAF',
-      originalPath: '/photos/DXT51946.RAF',
-      isOffline: false,
-      exifInfo: { make: 'FUJIFILM', model: 'X-T5', filmMode: 'Nostalgic Neg.' },
-    });
-    vi.mocked(getAssetInfo).mockResolvedValue(asset);
-    const { findByTestId, getByRole, getByText } = render(DetailPanelFilmSimulation, {
-      filmMode: 'Nostalgic Neg.',
-      asset,
+  it('loads the recipe from the exact server-mapped JPEG while keeping the RAW banner immutable', async () => {
+    const raw = rawAsset();
+    const ordinaryJpeg = assetFactory.build({ id: 'ordinary-id', originalFileName: 'ordinary.jpg' });
+    const editJpeg = assetFactory.build({ id: 'edit-id', originalFileName: 'anything-at-all.jpg' });
+    vi.mocked(getAssetEdits).mockResolvedValue({ assetId: editJpeg.id, edits: [editAction('reala-ace-v2')] });
+
+    const { baseElement, findByText, findByTestId } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: ordinaryJpeg,
+      sourceAsset: raw,
       isOwner: true,
+    });
+
+    expect(await findByTestId('fuji-raw-editor')).toBeTruthy();
+    expect(await findByText('REALA ACE')).toBeTruthy();
+    expect(getAssetEdits).toHaveBeenCalledOnce();
+    expect(getAssetEdits).toHaveBeenCalledWith({ id: ordinaryJpeg.id });
+    const figure = baseElement.querySelector('[data-testid="film-simulation-graphic"]');
+    expect(figure?.querySelector(':scope .classic-chrome-monogram')?.textContent).toBe('CC');
+    expect(figure?.querySelector('title')?.textContent).toBe('Classic Chrome');
+  });
+
+  it('creates an edit JPEG from the RAW and reports its exact ID after publication', async () => {
+    const raw = rawAsset();
+    const onDeveloped = vi.fn();
+    setReadyEvent(raw.id, 'edit-id');
+
+    const { findByTestId, getByRole, getByText } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: raw,
+      sourceAsset: raw,
+      isOwner: true,
+      onDeveloped,
     });
 
     expect(await findByTestId('fuji-develop-levels')).toBeTruthy();
@@ -111,7 +174,7 @@ describe('DetailPanelFilmSimulation', () => {
 
     await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());
     expect(vi.mocked(editAsset).mock.calls[0][0]).toMatchObject({
-      id: 'asset-id',
+      id: raw.id,
       assetEditsCreateDto: {
         edits: [
           {
@@ -121,46 +184,51 @@ describe('DetailPanelFilmSimulation', () => {
         ],
       },
     });
+    await waitFor(() => expect(onDeveloped).toHaveBeenCalledWith({ sourceAssetId: raw.id, editAssetId: 'edit-id' }));
   });
 
-  it('does not leave a new asset disabled while an earlier render is in flight', async () => {
-    const assetA = assetFactory.build({
-      id: 'asset-a',
-      originalFileName: 'DXT51946.RAF',
-      originalPath: '/photos/DXT51946.RAF',
-      isOffline: false,
-      exifInfo: { make: 'FUJIFILM', model: 'X-T5', filmMode: 'Nostalgic Neg.' },
-    });
-    const assetB = assetFactory.build({
-      id: 'asset-b',
-      originalFileName: 'DXT50894.RAF',
-      originalPath: '/photos/DXT50894.RAF',
-      isOffline: false,
-      exifInfo: { make: 'FUJIFILM', model: 'X-T5', filmMode: 'PROVIA/Standard' },
-    });
-    let resolveEdit!: (value: Awaited<ReturnType<typeof editAsset>>) => void;
-    const pendingEdit = new Promise<Awaited<ReturnType<typeof editAsset>>>((resolve) => (resolveEdit = resolve));
-    vi.mocked(editAsset).mockReturnValue(pendingEdit);
-    vi.mocked(getAssetInfo).mockResolvedValue(assetA);
+  it('reuses the same published edit JPEG while authorizing further changes through the RAW', async () => {
+    const raw = rawAsset();
+    const editJpeg = assetFactory.build({ id: 'edit-id', originalFileName: 'developed.jpg' });
+    vi.mocked(getAssetEdits).mockResolvedValue({ assetId: editJpeg.id, edits: [editAction('reala-ace-v2')] });
+    setReadyEvent(raw.id, editJpeg.id);
 
-    const { getByRole, getByText, rerender } = render(DetailPanelFilmSimulation, {
-      filmMode: 'Nostalgic Neg.',
-      asset: assetA,
+    const { getByRole, getByText } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: editJpeg,
+      sourceAsset: raw,
       isOwner: true,
     });
 
     await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
     await fireEvent.click(getByRole('button', { name: 'Choose' }));
     await fireEvent.click(getByText('Velvia'));
+
     await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());
+    expect(vi.mocked(editAsset).mock.calls[0][0].id).toBe(raw.id);
+  });
 
-    await rerender({ filmMode: 'PROVIA/Standard', asset: assetB, isOwner: true });
+  it('retries a failed first render through the RAW while reusing its durable reserved JPEG ID', async () => {
+    const raw = rawAsset();
+    vi.mocked(getAssetEdits).mockResolvedValue({ assetId: 'reserved-edit-id', edits: [] });
+    vi.mocked(editAsset).mockResolvedValue({
+      assetId: 'reserved-edit-id',
+      edits: [editAction('velvia-vivid')],
+    });
+    setReadyEvent(raw.id, 'reserved-edit-id');
 
-    await waitFor(() => expect(getAssetEdits).toHaveBeenCalledWith({ id: 'asset-b' }));
+    const { getByRole, getByText } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: raw,
+      sourceAsset: raw,
+      isOwner: true,
+    });
+
     await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
+    await fireEvent.click(getByRole('button', { name: 'Choose' }));
+    await fireEvent.click(getByText('Velvia'));
 
-    resolveEdit({ assetId: assetA.id, edits: [] });
-    await pendingEdit;
-    await waitFor(() => expect(getAssetInfo).toHaveBeenCalledWith({ id: assetA.id }));
+    await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());
+    expect(vi.mocked(editAsset).mock.calls[0][0].id).toBe(raw.id);
   });
 });

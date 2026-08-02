@@ -1,6 +1,7 @@
 import { AssetType, ImmichWorker, JobName, JobStatus, QueueName } from 'src/enum';
 import { JobService } from 'src/services/job.service';
 import { JobItem } from 'src/types';
+import { getAssetEditRevision } from 'src/utils/editor';
 import { AssetFactory } from 'test/factories/asset.factory';
 import { newUuid } from 'test/small.factory';
 import { newTestService, ServiceMocks } from 'test/utils';
@@ -30,6 +31,193 @@ describe(JobService.name, () => {
       expect(mocks.event.emit).toHaveBeenCalledWith('JobSuccess', { job, response: JobStatus.Success });
       expect(mocks.event.emit).toHaveBeenCalledWith('JobComplete', QueueName.BackgroundTask, job);
       expect(mocks.logger.error).not.toHaveBeenCalled();
+    });
+
+    it('should notify the asset owner when edited derivative rendering throws', async () => {
+      const asset = AssetFactory.create({ id: 'asset-1' });
+      const job: JobItem = { name: JobName.AssetEditThumbnailGeneration, data: { id: asset.id } };
+      mocks.job.run.mockRejectedValue(new Error('renderer failed'));
+      mocks.asset.getById.mockResolvedValue(asset as never);
+      mocks.assetEdit.getWithSyncInfo.mockResolvedValue([]);
+
+      await sut.onJobRun(QueueName.Editor, job);
+
+      expect(mocks.websocket.clientSend).toHaveBeenCalledWith('AssetEditFailedV1', asset.ownerId, {
+        assetId: asset.id,
+        edit: [],
+      });
+    });
+
+    it('should notify the asset owner when edited derivative rendering reports failure', async () => {
+      const asset = AssetFactory.create({ id: 'asset-1' });
+      const job: JobItem = { name: JobName.AssetEditThumbnailGeneration, data: { id: asset.id } };
+      mocks.job.run.mockResolvedValue(JobStatus.Failed);
+      mocks.asset.getById.mockResolvedValue(asset as never);
+      mocks.assetEdit.getWithSyncInfo.mockResolvedValue([]);
+
+      await sut.onJobRun(QueueName.Editor, job);
+
+      expect(mocks.websocket.clientSend).toHaveBeenCalledWith('AssetEditFailedV1', asset.ownerId, {
+        assetId: asset.id,
+        edit: [],
+      });
+    });
+
+    it('should correlate a failed Fuji edit JPEG render with its immutable RAW source', async () => {
+      const sourceAssetId = newUuid();
+      const sourceAsset = AssetFactory.create({ id: sourceAssetId, originalFileName: 'DXT00001.RAF' });
+      const editAssetId = newUuid();
+      const pendingEdits = [
+        {
+          id: newUuid(),
+          assetId: editAssetId,
+          sequence: 0,
+          action: 'fuji_develop',
+          parameters: {
+            profileSlug: 'nostalgic-neg',
+            processModel: 'lightroom-pv2012-independent-v6',
+            exposure: 0,
+            contrast: 0,
+            highlights: 0,
+            shadows: 0,
+            whites: 0,
+            blacks: 0,
+            temperature: null,
+            tint: null,
+            vibrance: 0,
+            saturation: 0,
+          },
+        },
+      ];
+      const revision = getAssetEditRevision(pendingEdits);
+      const job: JobItem = {
+        name: JobName.AssetEditThumbnailGeneration,
+        data: { id: editAssetId, fujiSourceId: sourceAssetId, revision },
+      };
+      mocks.job.run.mockRejectedValue(new Error('renderer failed'));
+      mocks.asset.getById.mockImplementation((id) =>
+        Promise.resolve((id === sourceAssetId ? sourceAsset : undefined) as never),
+      );
+      mocks.asset.markFujiEditFailedIfCurrent.mockResolvedValue({
+        sourceAssetId,
+        editAssetId,
+        pendingEdits: pendingEdits as never,
+        requestedRevision: revision,
+        publishedRevision: null,
+        status: 'failed',
+        lastError: 'render_failed',
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      await sut.onJobRun(QueueName.Editor, job);
+
+      expect(mocks.asset.markFujiEditFailedIfCurrent).toHaveBeenCalledWith({
+        editAssetId,
+        requestedRevision: revision,
+        errorCode: 'render_failed',
+      });
+      expect(mocks.assetEdit.getWithSyncInfo).not.toHaveBeenCalled();
+      expect(mocks.websocket.clientSend).toHaveBeenCalledWith('AssetEditFailedV1', sourceAsset.ownerId, {
+        assetId: editAssetId,
+        sourceAssetId,
+        edit: pendingEdits,
+      });
+      expect(mocks.websocket.clientSend).not.toHaveBeenCalledWith(
+        'AssetEditReadyV2',
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    it('should publish a successful Fuji edit JPEG event correlated with its RAW source', async () => {
+      const sourceAssetId = newUuid();
+      const editAsset = AssetFactory.create({ isEdited: true });
+      const publishedEdits = [
+        {
+          id: newUuid(),
+          assetId: editAsset.id,
+          sequence: 0,
+          action: 'fuji_develop',
+          parameters: {
+            profileSlug: 'nostalgic-neg',
+            processModel: 'lightroom-pv2012-independent-v6',
+            exposure: 0,
+            contrast: 0,
+            highlights: 0,
+            shadows: 0,
+            whites: 0,
+            blacks: 0,
+            temperature: null,
+            tint: null,
+            vibrance: 0,
+            saturation: 0,
+          },
+        },
+      ];
+      const revision = getAssetEditRevision(publishedEdits);
+      const job: JobItem = {
+        name: JobName.AssetEditThumbnailGeneration,
+        data: { id: editAsset.id, fujiSourceId: sourceAssetId, revision },
+      };
+      mocks.job.run.mockResolvedValue(JobStatus.Success);
+      mocks.asset.getById.mockResolvedValue(editAsset as never);
+      mocks.asset.getFujiEditByEditAssetId.mockResolvedValue({
+        sourceAssetId,
+        editAssetId: editAsset.id,
+        pendingEdits: null,
+        requestedRevision: null,
+        publishedRevision: revision,
+        status: 'ready',
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      mocks.assetEdit.getWithSyncInfo.mockResolvedValue(publishedEdits as never);
+
+      await sut.onJobRun(QueueName.Editor, job);
+
+      expect(mocks.websocket.clientSend).toHaveBeenCalledWith('AssetEditReadyV2', editAsset.ownerId, {
+        asset: expect.objectContaining({ id: editAsset.id, isEdited: true }),
+        sourceAssetId,
+        edit: publishedEdits,
+      });
+      expect(mocks.websocket.clientSend).not.toHaveBeenCalledWith(
+        'AssetEditFailedV1',
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    it('should not report a superseded Fuji render as the current request failure', async () => {
+      const sourceAssetId = newUuid();
+      const editAssetId = newUuid();
+      const staleRevision = getAssetEditRevision([{ id: newUuid() }]);
+      const job: JobItem = {
+        name: JobName.AssetEditThumbnailGeneration,
+        data: {
+          id: editAssetId,
+          fujiSourceId: sourceAssetId,
+          revision: staleRevision,
+        },
+      };
+      mocks.job.run.mockRejectedValue(new Error('stale renderer failed'));
+      mocks.asset.markFujiEditFailedIfCurrent.mockResolvedValue(undefined);
+
+      await sut.onJobRun(QueueName.Editor, job);
+
+      expect(mocks.asset.markFujiEditFailedIfCurrent).toHaveBeenCalledWith({
+        editAssetId,
+        requestedRevision: staleRevision,
+        errorCode: 'render_failed',
+      });
+      expect(mocks.websocket.clientSend).not.toHaveBeenCalledWith(
+        'AssetEditFailedV1',
+        expect.anything(),
+        expect.anything(),
+      );
     });
 
     const tests: Array<{ item: JobItem; jobs: JobName[]; stub?: any }> = [

@@ -2,7 +2,6 @@
   import ClassicChromeBanner from '$lib/components/asset-viewer/ClassicChromeBanner.svelte';
   import DetailPanelDevelopSlider from '$lib/components/asset-viewer/DetailPanelDevelopSlider.svelte';
   import FujifilmFilmSimulationBanner from '$lib/components/asset-viewer/FujifilmFilmSimulationBanner.svelte';
-  import { eventManager } from '$lib/managers/event-manager.svelte';
   import { waitForWebsocketEvent } from '$lib/stores/websocket';
   import {
     createFujiDevelopParameters,
@@ -15,6 +14,7 @@
     isFujiDevelopParameters,
     isSupportedFujiRawAsset,
     mergeFujiDevelopEdit,
+    type FujiDevelopedAsset,
     type FujiDevelopParameters,
     type FujiDevelopSettings,
     type StoredAssetEdit,
@@ -27,54 +27,63 @@
   } from '$lib/utils/film-simulation';
   import { filmSimulationBannerConfigs } from '$lib/utils/film-simulation-banner';
   import { handleError } from '$lib/utils/handle-error';
-  import {
-    editAsset,
-    getAssetEdits,
-    getAssetInfo,
-    type AssetEditsCreateDto,
-    type AssetResponseDto,
-  } from '@immich/sdk';
+  import { editAsset, getAssetEdits, type AssetEditsCreateDto, type AssetResponseDto } from '@immich/sdk';
   import { toastManager } from '@immich/ui';
   import { t } from 'svelte-i18n';
 
   interface Props {
     filmMode: string;
     asset?: AssetResponseDto;
+    sourceAsset?: AssetResponseDto;
     isOwner?: boolean;
     developEnabled?: boolean;
+    onDeveloped?: (result: FujiDevelopedAsset) => Promise<void> | void;
   }
 
   type RenderState = 'idle' | 'rendering' | 'pending' | 'ready' | 'error';
 
-  let { filmMode, asset, isOwner = false, developEnabled = true }: Props = $props();
+  let { filmMode, asset, sourceAsset, isOwner = false, developEnabled = true, onDeveloped }: Props = $props();
   let selectorOpen = $state(false);
   let levelsOpen = $state(false);
   let isLoading = $state(false);
-  let activeApply = $state<{ assetId: string; sequence: number }>();
+  let activeApply = $state<{ sourceAssetId: string; sequence: number }>();
   let loadError = $state('');
   let applyError = $state('');
   let renderState = $state<RenderState>('idle');
   let storedEdits = $state<StoredAssetEdit[]>([]);
+  let editAssetId = $state<string>();
   let settings = $state<FujiDevelopSettings>(defaultFujiDevelopSettings());
   let profileSlug = $state<FujiFilmSimulationSlug>(getAsShotFujiProfileSlug(filmMode));
   let savedSignature = $state<string>();
+  let hasUnpublishedEdit = $state(false);
   let loadSequence = 0;
   let applySequence = 0;
 
   let canEdit = $derived(
-    Boolean(developEnabled && asset && isOwner && !asset.isOffline && isSupportedFujiRawAsset(asset)),
+    Boolean(
+      developEnabled &&
+      asset &&
+      sourceAsset &&
+      isOwner &&
+      !sourceAsset.isOffline &&
+      isSupportedFujiRawAsset(sourceAsset),
+    ),
   );
-  let isApplying = $derived(Boolean(asset?.id && activeApply?.assetId === asset.id));
+  let isApplying = $derived(Boolean(sourceAsset?.id && activeApply?.sourceAssetId === sourceAsset.id));
   let selectedGraphic = $derived(getFilmSimulationBySlug(profileSlug));
-  let graphic = $derived(canEdit ? selectedGraphic : getFilmSimulationGraphic(filmMode));
-  let displayTitle = $derived(canEdit ? selectedGraphic.label : filmMode);
+  // This banner describes immutable camera EXIF. The requested development
+  // profile is shown separately below and must never masquerade as the RAW's
+  // as-shot film simulation, even while a render is pending or has failed.
+  let graphic = $derived(getFilmSimulationGraphic(filmMode));
+  let displayTitle = $derived(filmMode);
   let isClassicChrome = $derived(graphic?.slug === 'classic-chrome');
   let bannerConfig = $derived(graphic?.banner ? filmSimulationBannerConfigs[graphic.banner] : undefined);
   let isVectorBanner = $derived(isClassicChrome || Boolean(bannerConfig));
   let draftParameters = $derived(createFujiDevelopParameters(profileSlug, settings));
   let controlsDisabled = $derived(isLoading || isApplying || Boolean(loadError));
   let hasUnsavedChanges = $derived(
-    !isLoading && (savedSignature === undefined || savedSignature !== fujiDevelopSignature(draftParameters)),
+    !isLoading &&
+      (hasUnpublishedEdit || savedSignature === undefined || savedSignature !== fujiDevelopSignature(draftParameters)),
   );
 
   const toStoredEdits = (edits: Array<{ id?: string; action: unknown; parameters: unknown }>): StoredAssetEdit[] =>
@@ -98,7 +107,7 @@
     saturation: parameters.saturation,
   });
 
-  const loadEdits = async (assetId: string, asShotSlug: FujiFilmSimulationSlug, sequence: number) => {
+  const loadEdits = async (selectedAsset: AssetResponseDto, asShotSlug: FujiFilmSimulationSlug, sequence: number) => {
     isLoading = true;
     loadError = '';
     applyError = '';
@@ -106,25 +115,33 @@
     renderState = 'idle';
 
     try {
-      const response = await getAssetEdits({ id: assetId });
+      // The server resolves any member of the stack to the durable Fuji edit
+      // mapping. This is authoritative even when the edit JPEG is only reserved
+      // after a failed first render, and avoids guessing from filenames.
+      const response = await getAssetEdits({ id: selectedAsset.id });
+      const edits = toStoredEdits(response.edits as Array<{ id?: string; action: unknown; parameters: unknown }>);
       if (sequence !== loadSequence) {
         return;
       }
 
-      const edits = toStoredEdits(response.edits as Array<{ id?: string; action: unknown; parameters: unknown }>);
       const developEdit = findFujiDevelopEdit(edits);
+      editAssetId = response.assetId !== selectedAsset.id || Boolean(developEdit) ? response.assetId : undefined;
       storedEdits = edits;
       profileSlug = developEdit?.parameters.profileSlug ?? asShotSlug;
       settings = developEdit ? settingsFromParameters(developEdit.parameters) : defaultFujiDevelopSettings();
       savedSignature = developEdit ? fujiDevelopSignature(developEdit.parameters) : undefined;
+      hasUnpublishedEdit = false;
       renderState = developEdit ? 'ready' : 'idle';
     } catch (error) {
       if (sequence === loadSequence) {
-        loadError = handleError(error, $t('fuji_develop_load_error'), { notify: false }) ?? $t('fuji_develop_load_error');
+        loadError =
+          handleError(error, $t('fuji_develop_load_error'), { notify: false }) ?? $t('fuji_develop_load_error');
         storedEdits = [];
+        editAssetId = undefined;
         profileSlug = asShotSlug;
         settings = defaultFujiDevelopSettings();
         savedSignature = undefined;
+        hasUnpublishedEdit = false;
       }
     } finally {
       if (sequence === loadSequence) {
@@ -134,20 +151,23 @@
   };
 
   $effect(() => {
-    const assetId = canEdit ? asset?.id : undefined;
+    const selectedAsset = canEdit ? asset : undefined;
+    const source = canEdit ? sourceAsset : undefined;
     const asShotSlug = getAsShotFujiProfileSlug(filmMode);
     const sequence = ++loadSequence;
 
-    if (!assetId) {
+    if (!selectedAsset || !source) {
       storedEdits = [];
+      editAssetId = undefined;
       profileSlug = asShotSlug;
       settings = defaultFujiDevelopSettings();
       savedSignature = undefined;
+      hasUnpublishedEdit = false;
       isLoading = false;
       return;
     }
 
-    void loadEdits(assetId, asShotSlug, sequence);
+    void loadEdits(selectedAsset, asShotSlug, sequence);
     return () => {
       if (loadSequence === sequence) {
         loadSequence++;
@@ -156,7 +176,7 @@
   });
 
   const saveParameters = async (parameters: FujiDevelopParameters) => {
-    if (!asset || !canEdit || isApplying || isLoading || loadError) {
+    if (!asset || !sourceAsset || !canEdit || isApplying || isLoading || loadError) {
       return;
     }
 
@@ -167,63 +187,88 @@
       return;
     }
 
-    const sourceAsset = asset;
-    const assetId = sourceAsset.id;
+    const sourceAssetId = sourceAsset.id;
     const sequence = ++applySequence;
     const mergedEdits = mergeFujiDevelopEdit(storedEdits, parameters);
     const requestedSignature = fujiDevelopSignature(parameters);
-    activeApply = { assetId, sequence };
+    activeApply = { sourceAssetId, sequence };
     applyError = '';
     renderState = 'rendering';
+    const completionWait = new AbortController();
 
     try {
       const editCompleted = waitForWebsocketEvent(
         'AssetEditReadyV2',
         (event) => {
-          if (event.asset.id !== assetId) {
+          if (event.sourceAssetId !== sourceAssetId || (editAssetId && event.asset.id !== editAssetId)) {
             return false;
           }
           const completedEdits = toStoredEdits(
             event.edit as unknown as Array<{ id?: string; action: unknown; parameters: unknown }>,
           );
           const completedDevelopEdit = findFujiDevelopEdit(completedEdits);
-          return completedDevelopEdit ? fujiDevelopSignature(completedDevelopEdit.parameters) === requestedSignature : false;
+          return completedDevelopEdit
+            ? fujiDevelopSignature(completedDevelopEdit.parameters) === requestedSignature
+            : false;
         },
         FUJI_DEVELOP_READY_TIMEOUT_MS,
+        completionWait.signal,
+      );
+      const editFailed: Promise<never> = waitForWebsocketEvent(
+        'AssetEditFailedV1',
+        (event) => {
+          if (event.sourceAssetId !== sourceAssetId || (editAssetId && event.assetId !== editAssetId)) {
+            return false;
+          }
+          const failedEdits = toStoredEdits(
+            event.edit as unknown as Array<{ id?: string; action: unknown; parameters: unknown }>,
+          );
+          const failedDevelopEdit = findFujiDevelopEdit(failedEdits);
+          return failedDevelopEdit ? fujiDevelopSignature(failedDevelopEdit.parameters) === requestedSignature : false;
+        },
+        FUJI_DEVELOP_READY_TIMEOUT_MS,
+        completionWait.signal,
+      ).then(() => {
+        throw new Error('Fuji RAW derivative rendering failed');
+      });
+
+      const completion = Promise.race([editCompleted, editFailed]);
+      const editRequest = editAsset({
+        // Always authorize through the immutable RAW. After a failed first
+        // render the reserved JPEG UUID deliberately has no asset row yet;
+        // the server-side RAW mapping still reuses that exact UUID.
+        id: sourceAssetId,
+        assetEditsCreateDto: { edits: mergedEdits } as unknown as AssetEditsCreateDto,
+      }).then((response) => {
+        if (activeApply?.sourceAssetId === sourceAssetId && activeApply.sequence === sequence) {
+          editAssetId = response.assetId;
+          storedEdits = toStoredEdits(response.edits as Array<{ id?: string; action: unknown; parameters: unknown }>);
+          hasUnpublishedEdit = true;
+        }
+        return response;
+      });
+      const [response, [completedEvent]] = await Promise.all([editRequest, completion]);
+
+      if (completedEvent.asset.id !== response.assetId) {
+        throw new Error('Fuji RAW renderer completed an unexpected edit asset');
+      }
+
+      const completedEdits = toStoredEdits(
+        completedEvent.edit as unknown as Array<{ id?: string; action: unknown; parameters: unknown }>,
       );
 
-      const [, [completedEvent]] = await Promise.all([
-        editAsset({
-          id: assetId,
-          assetEditsCreateDto: { edits: mergedEdits } as unknown as AssetEditsCreateDto,
-        }),
-        editCompleted,
-      ]);
-
-      eventManager.emit('AssetEditsApplied', assetId);
-
-      if (asset?.id === assetId && activeApply?.sequence === sequence) {
-        storedEdits = mergedEdits;
+      if (sourceAsset?.id === sourceAssetId && activeApply?.sequence === sequence) {
+        editAssetId = response.assetId;
+        storedEdits = completedEdits;
         savedSignature = requestedSignature;
+        hasUnpublishedEdit = false;
         renderState = 'ready';
         toastManager.primary($t('fuji_develop_success'));
       }
 
-      eventManager.emit('AssetUpdate', {
-        ...sourceAsset,
-        thumbhash: completedEvent.asset.thumbhash,
-        width: completedEvent.asset.width,
-        height: completedEvent.asset.height,
-        isEdited: completedEvent.asset.isEdited,
-        // The matched completion proves new bytes are published. Use a fresh
-        // client cache token immediately; the canonical server value follows.
-        updatedAt: new Date().toISOString(),
-      });
-      void getAssetInfo({ id: assetId })
-        .then((refreshedAsset) => eventManager.emit('AssetUpdate', refreshedAsset))
-        .catch(() => undefined);
+      await onDeveloped?.({ sourceAssetId, editAssetId: response.assetId });
     } catch (error) {
-      if (asset?.id !== assetId || activeApply?.sequence !== sequence) {
+      if (sourceAsset?.id !== sourceAssetId || activeApply?.sequence !== sequence) {
         return;
       }
 
@@ -236,6 +281,7 @@
         applyError = handleError(error, $t('fuji_develop_apply_error')) ?? $t('fuji_develop_apply_error');
       }
     } finally {
+      completionWait.abort();
       if (activeApply?.sequence === sequence) {
         activeApply = undefined;
       }
@@ -324,7 +370,9 @@
         <div class="min-w-0">
           <p class="truncate text-sm font-medium text-immich-fg dark:text-immich-dark-fg">{selectedGraphic.label}</p>
           <p class="truncate text-xs text-immich-fg/60 dark:text-immich-dark-fg/60">
-            {$t('fuji_develop_as_shot', { values: { simulation: getFilmSimulationBySlug(getAsShotFujiProfileSlug(filmMode)).label } })}
+            {$t('fuji_develop_as_shot', {
+              values: { simulation: getFilmSimulationBySlug(getAsShotFujiProfileSlug(filmMode)).label },
+            })}
           </p>
         </div>
         <button
@@ -371,9 +419,11 @@
           class="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-sm font-medium [&::-webkit-details-marker]:hidden"
         >
           <span>{$t('fuji_develop_levels')}</span>
-          <span aria-hidden="true" class="text-xs text-immich-fg/60 dark:text-immich-dark-fg/60">{levelsOpen ? '−' : '+'}</span>
+          <span aria-hidden="true" class="text-xs text-immich-fg/60 dark:text-immich-dark-fg/60"
+            >{levelsOpen ? '−' : '+'}</span
+          >
         </summary>
-        <div class="border-t border-black/10 px-3 py-3 dark:border-white/10">
+        <div class="border-t border-black/10 p-3 dark:border-white/10">
           <DetailPanelDevelopSlider
             id="fuji-exposure"
             label={$t('fuji_develop_exposure')}

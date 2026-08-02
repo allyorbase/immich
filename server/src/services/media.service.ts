@@ -1,14 +1,11 @@
 import { Injectable } from '@nestjs/common';
+import { parse as parsePath } from 'node:path';
 import { SystemConfig } from 'src/config';
 import { FACE_THUMBNAIL_SIZE, JOBS_ASSET_PAGINATION_SIZE } from 'src/constants';
 import { ImagePathOptions, StorageCore, ThumbnailPathEntity } from 'src/cores/storage.core';
 import { AssetFile } from 'src/database';
 import { OnEvent, OnJob } from 'src/decorators';
-import {
-  AssetEditAction,
-  CropParameters,
-  FujiDevelopParametersSchema,
-} from 'src/dtos/editing.dto';
+import { AssetEditAction, CropParameters, FujiDevelopParametersSchema } from 'src/dtos/editing.dto';
 import { SystemConfigFFmpegDto } from 'src/dtos/system-config.dto';
 import {
   AssetFileType,
@@ -45,12 +42,7 @@ import {
   VideoStreamInfo,
 } from 'src/types';
 import { getAssetFile, getDimensions } from 'src/utils/asset.util';
-import {
-  checkFaceVisibility,
-  checkOcrVisibility,
-  getAssetEditRevision,
-  getSpatialAssetEdits,
-} from 'src/utils/editor';
+import { checkFaceVisibility, checkOcrVisibility, getAssetEditRevision, getSpatialAssetEdits } from 'src/utils/editor';
 import { getFujiRevisionPath, isFujiRenderedPath, isLegacyEditedPath } from 'src/utils/fuji';
 import { BaseConfig, ThumbnailConfig } from 'src/utils/media';
 import { mimeTypes } from 'src/utils/mime-types';
@@ -185,6 +177,10 @@ export class MediaService extends BaseService {
 
   @OnJob({ name: JobName.AssetEditThumbnailGeneration, queue: QueueName.Editor })
   async handleAssetEditThumbnailGeneration(job: JobOf<JobName.AssetEditThumbnailGeneration>): Promise<JobStatus> {
+    if (job.fujiSourceId) {
+      return this.handleFujiEditThumbnailGeneration(job);
+    }
+
     const { id } = job;
     const currentEdits = await this.assetEditRepository.getAll(id);
     const currentRevision = getAssetEditRevision(currentEdits);
@@ -250,6 +246,110 @@ export class MediaService extends BaseService {
     return (await this.isEditRevisionCurrent(id, job.revision)) ? JobStatus.Failed : JobStatus.Skipped;
   }
 
+  /**
+   * Render a staged Fuji request without touching either the immutable RAW or
+   * the currently published edit JPEG. Publication is a single database CAS;
+   * until it succeeds the old recipe and old pixels remain paired.
+   */
+  private async handleFujiEditThumbnailGeneration(
+    job: JobOf<JobName.AssetEditThumbnailGeneration>,
+  ): Promise<JobStatus> {
+    const { id: editAssetId, fujiSourceId: sourceAssetId, revision } = job;
+    if (!sourceAssetId || !revision) {
+      this.logger.warn(`Invalid Fuji edit job for asset ${editAssetId}: missing source or revision`);
+      return JobStatus.Failed;
+    }
+
+    const request = await this.assetRepository.getCurrentFujiEditRequest({
+      editAssetId,
+      sourceAssetId,
+      requestedRevision: revision,
+    });
+    if (!request?.pendingEdits) {
+      this.logger.debug(`Skipping stale Fuji edit render for asset ${editAssetId}`);
+      return JobStatus.Skipped;
+    }
+
+    const sourceAsset = await this.assetJobRepository.getForGenerateThumbnailJob(sourceAssetId);
+    if (!sourceAsset) {
+      this.logger.warn(`Fuji edit source ${sourceAssetId} is missing metadata or no longer exists`);
+      return JobStatus.Failed;
+    }
+
+    const config = await this.getConfig({ withCache: true });
+    const editSnapshot: ThumbnailAsset = {
+      ...sourceAsset,
+      id: editAssetId,
+      edits: request.pendingEdits,
+    };
+    const generated = await this.generateFujiEditedThumbnails(editSnapshot, config.image, revision, sourceAssetId);
+    if (!generated) {
+      return JobStatus.Skipped;
+    }
+
+    const fullSizeFile = generated.files.find((file) => file.type === AssetFileType.FullSize);
+    if (!fullSizeFile) {
+      this.logger.warn(`Fuji renderer did not produce a full-size JPEG for asset ${editAssetId}`);
+      return JobStatus.Failed;
+    }
+    const [{ size: fullSizeFileSize }, checksum] = await Promise.all([
+      this.storageRepository.stat(fullSizeFile.path),
+      this.cryptoRepository.hashFile(fullSizeFile.path),
+    ]);
+    const parsedName = parsePath(sourceAsset.originalFileName);
+    const result = await this.assetRepository.publishFujiEditIfCurrent({
+      sourceAssetId,
+      editAssetId,
+      expectedRevision: revision,
+      originalFileName: `${parsedName.name}.fuji-edit.jpg`,
+      fileSizeInByte: fullSizeFileSize,
+      checksum,
+      files: generated.files,
+      reservedFujiPaths: generated.reservedFujiPaths,
+      thumbhash: generated.thumbhash,
+      ...generated.fullsizeDimensions,
+    });
+
+    const cleanupJobs: JobItem[] = [];
+    if (result.standardPathsToDelete.length > 0) {
+      cleanupJobs.push({ name: JobName.FileDelete, data: { files: result.standardPathsToDelete } });
+    }
+    if (result.fujiCleanupPending) {
+      cleanupJobs.push({ name: JobName.FujiFileCleanup, data: {} });
+    }
+    if (result.committed) {
+      try {
+        await this.jobRepository.queueAll(cleanupJobs);
+      } catch (error) {
+        // Publication is already durable and the cleanup outbox is drained on
+        // worker bootstrap. A transient Redis failure must not suppress the
+        // authoritative Ready event for pixels that have already committed.
+        this.logger.warn(`Fuji edit ${editAssetId} published, but immediate cleanup scheduling failed: ${error}`);
+      }
+    } else {
+      await this.jobRepository.queueAll(cleanupJobs);
+    }
+
+    if (!result.committed) {
+      return (await this.isEditRevisionCurrent(editAssetId, revision, sourceAssetId))
+        ? JobStatus.Failed
+        : JobStatus.Skipped;
+    }
+
+    try {
+      await this.eventRepository.emit(result.stackCreated ? 'StackCreate' : 'StackUpdate', {
+        stackId: result.stackId,
+        userId: result.ownerId,
+      });
+    } catch (error) {
+      // Publication is already durable. A best-effort stack notification must
+      // never turn a committed render into a reported failure or suppress the
+      // authoritative AssetEditReadyV2 event emitted by JobService.
+      this.logger.warn(`Fuji edit ${editAssetId} published, but its stack notification failed: ${error}`);
+    }
+    return JobStatus.Success;
+  }
+
   @OnJob({ name: JobName.AssetGenerateThumbnails, queue: QueueName.ThumbnailGeneration })
   async handleGenerateThumbnails({ id }: JobOf<JobName.AssetGenerateThumbnails>): Promise<JobStatus> {
     const asset = await this.assetJobRepository.getForGenerateThumbnailJob(id);
@@ -289,7 +389,7 @@ export class MediaService extends BaseService {
       generated.files.filter((file) => !file.isEdited),
     );
 
-    if (persistedEdits.length === 0 && !asset.files.some((file) => file.isEdited)) {
+    if (persistedEdits.length === 0 && asset.files.every((file) => !file.isEdited)) {
       if (!asset.thumbhash || Buffer.compare(asset.thumbhash, generated.thumbhash) !== 0) {
         await this.assetRepository.update({ id: asset.id, thumbhash: generated.thumbhash });
       }
@@ -301,9 +401,7 @@ export class MediaService extends BaseService {
     }
 
     const reservedFujiPaths =
-      editedGenerated && 'reservedFujiPaths' in editedGenerated
-        ? (editedGenerated.reservedFujiPaths as string[])
-        : [];
+      editedGenerated && 'reservedFujiPaths' in editedGenerated ? (editedGenerated.reservedFujiPaths as string[]) : [];
     await this.commitEditedGeneration({
       asset: editSnapshot,
       expectedEditIds: persistedEdits.map(({ id: editId }) => editId),
@@ -969,22 +1067,30 @@ export class MediaService extends BaseService {
     }
   }
 
-  private async isEditRevisionCurrent(assetId: string, revision: string): Promise<boolean> {
+  private async isEditRevisionCurrent(assetId: string, revision: string, fujiSourceId?: string): Promise<boolean> {
+    if (fujiSourceId) {
+      return !!(await this.assetRepository.getCurrentFujiEditRequest({
+        editAssetId: assetId,
+        sourceAssetId: fujiSourceId,
+        requestedRevision: revision,
+      }));
+    }
     const edits = await this.assetEditRepository.getAll(assetId);
     return getAssetEditRevision(edits) === revision;
   }
 
   private async generateFujiEditedThumbnails(
     asset: ThumbnailAsset,
-    { image }: SystemConfig,
+    image: SystemConfig['image'],
     revision: string,
+    fujiSourceId?: string,
   ) {
     const fujiEdit = asset.edits.find((edit) => edit.action === AssetEditAction.FujiDevelop);
     if (!fujiEdit) {
       throw new Error(`Missing Fuji development edit for asset ${asset.id}`);
     }
 
-    if (!(await this.isEditRevisionCurrent(asset.id, revision))) {
+    if (!(await this.isEditRevisionCurrent(asset.id, revision, fujiSourceId))) {
       return null;
     }
 
@@ -1103,7 +1209,7 @@ export class MediaService extends BaseService {
       if (!revision) {
         throw new Error(`Missing edit revision for Fuji development of asset ${asset.id}`);
       }
-      generated = await this.generateFujiEditedThumbnails(asset, config, revision);
+      generated = await this.generateFujiEditedThumbnails(asset, config.image, revision);
       if (!generated) {
         return { isStale: true as const };
       }

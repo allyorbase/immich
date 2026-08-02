@@ -245,6 +245,8 @@ export interface IAssetEditJob extends IEntityJob {
   revision?: string;
   /** Delete superseded derivatives through the Fuji sidecar, which owns the writable media mount. */
   cleanupFuji?: boolean;
+  /** Immutable RAF source when `id` is a dedicated generated Fuji edit JPEG. */
+  fujiSourceId?: string;
 }
 
 export interface IAssetDeleteJob extends IEntityJob {

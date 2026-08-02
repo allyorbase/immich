@@ -15,7 +15,7 @@
   import { getAssetMediaUrl } from '$lib/utils';
   import { delay, getDimensions } from '$lib/utils/asset-utils';
   import { getByteUnitString } from '$lib/utils/byte-units';
-  import { isSupportedFujiRawAsset } from '$lib/utils/fuji-develop';
+  import { findFujiDevelopSourceAsset, type FujiDevelopedAsset } from '$lib/utils/fuji-develop';
   import { handleError } from '$lib/utils/handle-error';
   import { getParentPath } from '$lib/utils/tree-utils';
   import {
@@ -24,6 +24,7 @@
     getAssetInfo,
     type AlbumResponseDto,
     type AssetResponseDto,
+    type StackResponseDto,
   } from '@immich/sdk';
   import { Icon, IconButton, Link, LoadingSpinner, Text } from '@immich/ui';
   import { mdiCamera, mdiCameraIris, mdiClose, mdiImageOutline, mdiInformationOutline } from '@mdi/js';
@@ -39,10 +40,12 @@
 
   interface Props {
     asset: AssetResponseDto;
+    stack?: StackResponseDto | null;
     currentAlbum?: AlbumResponseDto | null;
+    onFujiDeveloped?: (result: FujiDevelopedAsset) => Promise<void> | void;
   }
 
-  let { asset, currentAlbum = null }: Props = $props();
+  let { asset, stack = null, currentAlbum = null, onFujiDeveloped }: Props = $props();
 
   let isOwner = $derived(authManager.authenticated && authManager.user.id === asset.ownerId);
   let latlng = $derived(
@@ -57,6 +60,7 @@
   );
   let previousId: string | undefined = $state();
   let previousRoute = $derived(currentAlbum?.id ? Route.viewAlbum(currentAlbum) : Route.photos());
+  let fujiSourceAsset = $derived(findFujiDevelopSourceAsset(asset, stack));
 
   const refreshAlbums = async () => {
     if (authManager.isSharedLink) {
@@ -276,12 +280,14 @@
         </div>
       {/if}
 
-      {#if asset.exifInfo?.filmMode || isSupportedFujiRawAsset(asset)}
+      {#if asset.exifInfo?.filmMode || fujiSourceAsset}
         <DetailPanelFilmSimulation
-          filmMode={asset.exifInfo?.filmMode ?? 'PROVIA/Standard'}
+          filmMode={fujiSourceAsset?.exifInfo?.filmMode ?? asset.exifInfo?.filmMode ?? 'PROVIA/Standard'}
           {asset}
+          sourceAsset={fujiSourceAsset}
           {isOwner}
           developEnabled={featureFlagsManager.value.fujiRawDevelop}
+          onDeveloped={onFujiDeveloped}
         />
       {/if}
 

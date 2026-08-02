@@ -1,14 +1,20 @@
 import { Kysely } from 'kysely';
-import { vi } from 'vitest';
-import { AssetEditAction } from 'src/dtos/editing.dto';
+import {
+  AssetEditAction,
+  FujiDevelopProcessModel,
+  FujiProfileSlug,
+  type PersistedAssetEditActionItem,
+} from 'src/dtos/editing.dto';
 import { AssetFileType, AssetOrder, AssetVisibility } from 'src/enum';
 import { AssetRepository } from 'src/repositories/asset.repository';
 import { LoggingRepository } from 'src/repositories/logging.repository';
 import { DB } from 'src/schema';
 import { BaseService } from 'src/services/base.service';
+import { getAssetEditRevision } from 'src/utils/editor';
 import { newMediumService } from 'test/medium.factory';
 import { factory } from 'test/small.factory';
 import { getKyselyDB } from 'test/utils';
+import { vi } from 'vitest';
 
 let defaultDatabase: Kysely<DB>;
 
@@ -139,11 +145,9 @@ describe(AssetRepository.name, () => {
       const { asset } = await ctx.newAsset({ ownerId: user.id });
       const failedPath = `/data/thumbs/${asset.id}_preview_fuji_${'a'.repeat(64)}_edited.jpeg`;
       await sut.reserveFujiRenderOutputs(asset.id, [failedPath], new Date(0));
-      await expect(
-        sut.drainFujiCleanup(async () => {
-          throw new Error('sidecar unavailable');
-        }),
-      ).rejects.toThrow('sidecar unavailable');
+      await expect(sut.drainFujiCleanup(() => Promise.reject(new Error('sidecar unavailable')))).rejects.toThrow(
+        'sidecar unavailable',
+      );
       await expect(
         ctx.database.selectFrom('fuji_cleanup_outbox').select('path').where('path', '=', failedPath).execute(),
       ).resolves.toEqual([{ path: failedPath }]);
@@ -160,14 +164,115 @@ describe(AssetRepository.name, () => {
       await sut.reserveFujiRenderOutputs(asset.id, [referencedPath], new Date(0));
       const cleanup = vi.fn().mockResolvedValue(undefined);
       await sut.drainFujiCleanup(cleanup);
-      expect(cleanup).toHaveBeenCalledWith([failedPath]);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(cleanup.mock.calls[0][0]).toContain(failedPath);
+      expect(cleanup.mock.calls[0][0]).not.toContain(referencedPath);
+      await expect(
+        ctx.database.selectFrom('fuji_cleanup_outbox').select('path').where('path', '=', referencedPath).execute(),
+      ).resolves.toEqual([]);
+    });
+
+    it('dissolves an old stack that would have one member after moving a dedicated Fuji JPEG', async () => {
+      const { ctx, sut } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: source } = await ctx.newAsset({ ownerId: user.id, originalFileName: 'DXT00001.RAF' });
+      const { asset: currentSibling } = await ctx.newAsset({ ownerId: user.id });
+      const { asset: oldPrimary } = await ctx.newAsset({ ownerId: user.id });
+      const editAssetId = factory.uuid();
+      const oldRevision = 'a'.repeat(64);
+      const oldFullSizePath = `/data/thumbs/${editAssetId}_fullsize_edited.jpeg`;
+      await ctx.newAsset({
+        id: editAssetId,
+        ownerId: user.id,
+        originalFileName: 'DXT00001.fuji-edit.jpg',
+        originalPath: oldFullSizePath,
+      });
+      const { stack: oldStack } = await ctx.newStack({ ownerId: user.id }, [oldPrimary.id, editAssetId]);
+      const { stack: currentStack } = await ctx.newStack({ ownerId: user.id }, [source.id, currentSibling.id]);
+
+      const pendingEdits: PersistedAssetEditActionItem[] = [
+        {
+          id: factory.uuid(),
+          action: AssetEditAction.FujiDevelop,
+          parameters: {
+            profileSlug: FujiProfileSlug.NostalgicNeg,
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            exposure: 0,
+            contrast: 0,
+            highlights: 0,
+            shadows: 0,
+            whites: 0,
+            blacks: 0,
+            temperature: null,
+            tint: null,
+            vibrance: 0,
+            saturation: 0,
+          },
+        },
+      ];
+      const revision = getAssetEditRevision(pendingEdits);
+      await ctx.database
+        .insertInto('fuji_edit_asset')
+        .values({
+          sourceAssetId: source.id,
+          editAssetId,
+          pendingEdits,
+          requestedRevision: revision,
+          publishedRevision: oldRevision,
+          status: 'pending',
+          lastError: null,
+        })
+        .execute();
+
+      const pathFor = (type: AssetFileType) => `/data/thumbs/${editAssetId}_${type}_fuji_${revision}_edited.jpeg`;
+      const files = [AssetFileType.FullSize, AssetFileType.Preview, AssetFileType.Thumbnail].map((type) => ({
+        assetId: editAssetId,
+        type,
+        path: pathFor(type),
+        isEdited: true,
+        isProgressive: false,
+        isTransparent: false,
+      }));
+      const reservedFujiPaths = files.map(({ path }) => path);
+      await sut.reserveFujiRenderOutputs(editAssetId, reservedFujiPaths, new Date(Date.now() + 60_000));
+
+      await expect(
+        sut.publishFujiEditIfCurrent({
+          sourceAssetId: source.id,
+          editAssetId,
+          expectedRevision: revision,
+          originalFileName: 'DXT00001.fuji-edit.jpg',
+          fileSizeInByte: 12_345,
+          checksum: Buffer.from('new dedicated Fuji JPEG checksum'),
+          files,
+          reservedFujiPaths,
+          thumbhash: factory.buffer(),
+          width: 100,
+          height: 100,
+        }),
+      ).resolves.toMatchObject({
+        committed: true,
+        stackId: currentStack.id,
+        standardPathsToDelete: [],
+        fujiCleanupPending: true,
+      });
+
+      await expect(
+        ctx.database.selectFrom('stack').select('id').where('id', '=', oldStack.id).executeTakeFirst(),
+      ).resolves.toBeUndefined();
+      await expect(
+        ctx.database.selectFrom('asset').select('stackId').where('id', '=', oldPrimary.id).executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ stackId: null });
+      await expect(
+        ctx.database.selectFrom('asset').select('stackId').where('id', '=', editAssetId).executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ stackId: currentStack.id });
       await expect(
         ctx.database
           .selectFrom('fuji_cleanup_outbox')
           .select('path')
-          .where('path', '=', referencedPath)
-          .execute(),
-      ).resolves.toEqual([]);
+          .where('path', '=', oldFullSizePath)
+          .executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ path: oldFullSizePath });
     });
   });
 

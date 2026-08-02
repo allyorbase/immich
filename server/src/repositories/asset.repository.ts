@@ -17,6 +17,7 @@ import { InjectKysely } from 'nestjs-kysely';
 import { LockableProperty, Stack } from 'src/database';
 import { Chunked, ChunkedArray, DummyValue, GenerateSql } from 'src/decorators';
 import { AuthDto } from 'src/dtos/auth.dto';
+import type { PersistedAssetEditActionItem } from 'src/dtos/editing.dto';
 import {
   AssetFileType,
   AssetOrder,
@@ -25,6 +26,7 @@ import {
   AssetType,
   AssetVisibility,
   CalendarHeatmapType,
+  ChecksumAlgorithm,
 } from 'src/enum';
 import { DB } from 'src/schema';
 import { AssetAudioTable, AssetKeyframeTable, AssetVideoTable } from 'src/schema/tables/asset-av.table';
@@ -53,6 +55,7 @@ import {
   withTagId,
   withTags,
 } from 'src/utils/database';
+import { getAssetEditRevision } from 'src/utils/editor';
 import { isFujiRenderedPath, isLegacyEditedPath } from 'src/utils/fuji';
 import { globToSqlPattern } from 'src/utils/misc';
 
@@ -68,6 +71,15 @@ export type CommitEditedFilesResult = {
   standardPathsToDelete: string[];
   fujiCleanupPending: boolean;
 };
+
+export type PublishFujiEditResult = Omit<CommitEditedFilesResult, 'committed'> & {
+  committed: true;
+  stackId: string;
+  stackCreated: boolean;
+  ownerId: string;
+};
+
+type RejectedFujiEditResult = Omit<CommitEditedFilesResult, 'committed'> & { committed: false };
 
 export type FujiCleanupDrainResult = {
   processed: number;
@@ -464,6 +476,134 @@ export class AssetRepository {
     return this.db.insertInto('asset').values(asset).returningAll().executeTakeFirstOrThrow();
   }
 
+  @GenerateSql({ params: [DummyValue.UUID] })
+  getFujiEditBySourceAssetId(sourceAssetId: string) {
+    return this.db
+      .selectFrom('fuji_edit_asset')
+      .selectAll('fuji_edit_asset')
+      .where('sourceAssetId', '=', asUuid(sourceAssetId))
+      .executeTakeFirst();
+  }
+
+  @GenerateSql({ params: [DummyValue.UUID] })
+  getFujiEditByEditAssetId(editAssetId: string) {
+    return this.db
+      .selectFrom('fuji_edit_asset')
+      .selectAll('fuji_edit_asset')
+      .where('editAssetId', '=', asUuid(editAssetId))
+      .executeTakeFirst();
+  }
+
+  /**
+   * Persist the newest validated request without changing the currently
+   * published JPEG recipe or files. The edit UUID is only a reservation until
+   * first publication creates the asset row with that exact ID.
+   *
+   * Locking the RAW serializes first-request races. A caller that loses that
+   * race receives the already-reserved edit UUID, never a second JPEG.
+   */
+  async requestFujiEdit({
+    sourceAssetId,
+    proposedEditAssetId,
+    pendingEdits,
+    requestedRevision,
+  }: {
+    sourceAssetId: string;
+    proposedEditAssetId: string;
+    pendingEdits: PersistedAssetEditActionItem[];
+    requestedRevision: string;
+  }) {
+    if (getAssetEditRevision(pendingEdits) !== requestedRevision) {
+      throw new Error('Fuji edit request revision does not match its pending edit IDs');
+    }
+
+    return this.db.transaction().execute(async (tx) => {
+      const source = await tx
+        .selectFrom('asset')
+        .select('id')
+        .where('id', '=', asUuid(sourceAssetId))
+        .forUpdate()
+        .executeTakeFirstOrThrow();
+      const existing = await tx
+        .selectFrom('fuji_edit_asset')
+        .select('editAssetId')
+        .where('sourceAssetId', '=', source.id)
+        .executeTakeFirst();
+
+      if (existing) {
+        return tx
+          .updateTable('fuji_edit_asset')
+          .set({
+            pendingEdits,
+            requestedRevision,
+            status: 'pending',
+            lastError: null,
+          })
+          .where('sourceAssetId', '=', source.id)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+      }
+
+      return tx
+        .insertInto('fuji_edit_asset')
+        .values({
+          sourceAssetId: source.id,
+          editAssetId: proposedEditAssetId,
+          pendingEdits,
+          requestedRevision,
+          status: 'pending',
+          lastError: null,
+        })
+        .returningAll()
+        .executeTakeFirstOrThrow();
+    });
+  }
+
+  getCurrentFujiEditRequest({
+    editAssetId,
+    sourceAssetId,
+    requestedRevision,
+  }: {
+    editAssetId: string;
+    sourceAssetId: string;
+    requestedRevision: string;
+  }) {
+    return this.db
+      .selectFrom('fuji_edit_asset')
+      .selectAll('fuji_edit_asset')
+      .where('editAssetId', '=', asUuid(editAssetId))
+      .where('sourceAssetId', '=', asUuid(sourceAssetId))
+      .where('requestedRevision', '=', requestedRevision)
+      .where('status', '=', 'pending')
+      .where('pendingEdits', 'is not', null)
+      .executeTakeFirst();
+  }
+
+  /** Mark only the still-current request failed; stale jobs cannot poison newer state. */
+  async markFujiEditFailedIfCurrent({
+    editAssetId,
+    requestedRevision,
+    errorCode,
+  }: {
+    editAssetId: string;
+    requestedRevision: string;
+    errorCode: string;
+  }) {
+    if (!/^[a-z0-9_]{1,64}$/.test(errorCode)) {
+      throw new Error('Fuji edit failure code must be a stable lowercase identifier');
+    }
+
+    return this.db
+      .updateTable('fuji_edit_asset')
+      .set({ status: 'failed', lastError: errorCode })
+      .where('editAssetId', '=', asUuid(editAssetId))
+      .where('requestedRevision', '=', requestedRevision)
+      .where('status', '=', 'pending')
+      .where('pendingEdits', 'is not', null)
+      .returningAll()
+      .executeTakeFirst();
+  }
+
   @ChunkedArray({ chunkSize: 4000 })
   async createAll(assets: Insertable<AssetTable>[]) {
     const ids = await this.db.insertInto('asset').values(assets).returning('id').execute();
@@ -595,6 +735,418 @@ export class AssetRepository {
   }
 
   /**
+   * Publish a staged Fuji render as one independently addressable JPEG. On
+   * first success this creates the asset, EXIF row, files, recipe, and stack
+   * membership together. On later success it swaps bytes and recipe together.
+   * A stale request commits nothing and releases its renderer paths for cleanup.
+   */
+  async publishFujiEditIfCurrent({
+    sourceAssetId,
+    editAssetId,
+    expectedRevision,
+    originalFileName,
+    fileSizeInByte,
+    checksum,
+    files,
+    reservedFujiPaths,
+    thumbhash,
+    width,
+    height,
+  }: {
+    sourceAssetId: string;
+    editAssetId: string;
+    expectedRevision: string;
+    originalFileName: string;
+    fileSizeInByte: number;
+    checksum: Buffer;
+    files: EditedFileUpsert[];
+    reservedFujiPaths: string[];
+    thumbhash: Buffer;
+    width: number;
+    height: number;
+  }): Promise<PublishFujiEditResult | RejectedFujiEditResult> {
+    const uniqueReservedPaths = [...new Set(reservedFujiPaths)];
+    const requiredFileTypes = [AssetFileType.FullSize, AssetFileType.Preview, AssetFileType.Thumbnail];
+    const fileTypes = new Set(files.map(({ type }) => type));
+    const filePaths = new Set(files.map(({ path }) => path));
+    const reservationPaths = new Set(uniqueReservedPaths);
+    if (
+      files.length !== requiredFileTypes.length ||
+      fileTypes.size !== requiredFileTypes.length ||
+      requiredFileTypes.some((type) => !fileTypes.has(type)) ||
+      uniqueReservedPaths.length !== requiredFileTypes.length ||
+      filePaths.size !== reservationPaths.size ||
+      [...filePaths].some((path) => !reservationPaths.has(path)) ||
+      files.some(({ path }) => !isFujiRenderedPath(path))
+    ) {
+      throw new Error('Fuji publication requires exactly the three reserved renderer outputs');
+    }
+    const requestedFullSize = files.find(({ type }) => type === AssetFileType.FullSize);
+    if (!requestedFullSize?.path.endsWith('.jpeg') || fileSizeInByte <= 0 || !Number.isSafeInteger(fileSizeInByte)) {
+      throw new Error('Fuji publication requires a non-empty full-size JPEG');
+    }
+    const failed = (fujiCleanupPending = uniqueReservedPaths.length > 0) => ({
+      committed: false as const,
+      standardPathsToDelete: [],
+      fujiCleanupPending,
+    });
+
+    return this.db.transaction().execute(async (tx) => {
+      const releaseReservedPaths = async () => {
+        if (uniqueReservedPaths.length > 0) {
+          await tx
+            .updateTable('fuji_cleanup_outbox')
+            .set({ availableAt: new Date() })
+            .where('assetId', '=', asUuid(editAssetId))
+            .where('path', 'in', uniqueReservedPaths)
+            .execute();
+        }
+      };
+
+      if (uniqueReservedPaths.length > 0) {
+        const reservations = await tx
+          .selectFrom('fuji_cleanup_outbox')
+          .select('path')
+          .where('assetId', '=', asUuid(editAssetId))
+          .where('path', 'in', uniqueReservedPaths)
+          .forUpdate()
+          .execute();
+        if (reservations.length !== uniqueReservedPaths.length) {
+          await releaseReservedPaths();
+          return failed(reservations.length > 0);
+        }
+      }
+
+      const source = await tx
+        .selectFrom('asset')
+        .selectAll('asset')
+        .where('id', '=', asUuid(sourceAssetId))
+        .where('deletedAt', 'is', null)
+        .forUpdate()
+        .executeTakeFirst();
+      const request = await tx
+        .selectFrom('fuji_edit_asset')
+        .selectAll('fuji_edit_asset')
+        .where('sourceAssetId', '=', asUuid(sourceAssetId))
+        .where('editAssetId', '=', asUuid(editAssetId))
+        .where('requestedRevision', '=', expectedRevision)
+        .where('status', '=', 'pending')
+        .forUpdate()
+        .executeTakeFirst();
+      if (!source || !request?.pendingEdits || getAssetEditRevision(request.pendingEdits) !== expectedRevision) {
+        await releaseReservedPaths();
+        return failed();
+      }
+
+      const fullSizeFile = requestedFullSize;
+      for (const file of files) {
+        if (file.assetId !== editAssetId || file.isEdited !== true) {
+          throw new Error('Fuji publication received a file for the wrong asset or a non-edited file');
+        }
+      }
+
+      let stackId = source.stackId;
+      let stackCreated = false;
+      if (stackId) {
+        await tx.selectFrom('stack').select('id').where('id', '=', stackId).forUpdate().executeTakeFirstOrThrow();
+      } else {
+        const stack = await tx
+          .insertInto('stack')
+          .values({ ownerId: source.ownerId, primaryAssetId: source.id })
+          .returning('id')
+          .executeTakeFirstOrThrow();
+        stackId = stack.id;
+        stackCreated = true;
+        await tx.updateTable('asset').set({ stackId, updatedAt: new Date() }).where('id', '=', source.id).execute();
+      }
+
+      const sourceExif = await tx
+        .selectFrom('asset_exif')
+        .selectAll('asset_exif')
+        .where('assetId', '=', source.id)
+        .executeTakeFirst();
+      const existingAsset = await tx
+        .selectFrom('asset')
+        .selectAll('asset')
+        .where('id', '=', asUuid(editAssetId))
+        .forUpdate()
+        .executeTakeFirst();
+      if (
+        existingAsset &&
+        (!request.publishedRevision ||
+          existingAsset.ownerId !== source.ownerId ||
+          existingAsset.libraryId !== null ||
+          existingAsset.isExternal ||
+          existingAsset.type !== AssetType.Image)
+      ) {
+        throw new Error(`Reserved Fuji edit asset ID ${editAssetId} is not the mapped generated JPEG`);
+      }
+      if (existingAsset && (existingAsset.deletedAt || existingAsset.status !== AssetStatus.Active)) {
+        throw new Error(`Fuji edit asset ${editAssetId} is trashed or deleted and cannot be silently restored`);
+      }
+
+      // If the user moved the RAW without its generated child, repair the old
+      // stack before attaching the child to the RAW's current stack. Never
+      // leave a stack primary pointing at an asset that is no longer a member.
+      if (existingAsset?.stackId && existingAsset.stackId !== stackId) {
+        const oldStack = await tx
+          .selectFrom('stack')
+          .select(['id', 'primaryAssetId'])
+          .where('id', '=', existingAsset.stackId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (oldStack) {
+          // Lock the members whose relationship is about to change. If fewer
+          // than two live assets remain after moving the generated JPEG,
+          // dissolve the old stack just like the normal asset-deletion path.
+          // Also repair a primary that is the moved JPEG (or is otherwise no
+          // longer a live member) before attaching the JPEG to the RAW's stack.
+          const remaining = await tx
+            .selectFrom('asset')
+            .select('id')
+            .where('stackId', '=', oldStack.id)
+            .where('id', '!=', asUuid(editAssetId))
+            .where('deletedAt', 'is', null)
+            .orderBy('id')
+            .forUpdate()
+            .execute();
+          if (remaining.length < 2) {
+            await tx.deleteFrom('stack').where('id', '=', oldStack.id).execute();
+          } else if (remaining.some(({ id }) => id === oldStack.primaryAssetId)) {
+            await tx.updateTable('stack').set({ updatedAt: new Date() }).where('id', '=', oldStack.id).execute();
+          } else {
+            await tx
+              .updateTable('stack')
+              .set({ primaryAssetId: remaining[0].id, updatedAt: new Date() })
+              .where('id', '=', oldStack.id)
+              .execute();
+          }
+        }
+      }
+
+      const now = new Date();
+      const existingExif = existingAsset
+        ? await tx
+            .selectFrom('asset_exif')
+            .select('fileSizeInByte')
+            .where('assetId', '=', asUuid(editAssetId))
+            .executeTakeFirst()
+        : undefined;
+      if (existingAsset) {
+        await tx
+          .updateTable('asset')
+          .set({
+            originalPath: fullSizeFile.path,
+            originalFileName,
+            fileModifiedAt: now,
+            checksum,
+            checksumAlgorithm: ChecksumAlgorithm.sha1File,
+            isOffline: false,
+            visibility: source.visibility,
+            stackId,
+            thumbhash,
+            width,
+            height,
+            isEdited: true,
+            updatedAt: now,
+          })
+          .where('id', '=', asUuid(editAssetId))
+          .execute();
+      } else {
+        await tx
+          .insertInto('asset')
+          .values({
+            id: editAssetId,
+            ownerId: source.ownerId,
+            type: AssetType.Image,
+            originalPath: fullSizeFile.path,
+            originalFileName,
+            fileCreatedAt: source.fileCreatedAt,
+            fileModifiedAt: now,
+            localDateTime: source.localDateTime,
+            checksum,
+            checksumAlgorithm: ChecksumAlgorithm.sha1File,
+            duration: null,
+            livePhotoVideoId: null,
+            libraryId: null,
+            visibility: source.visibility,
+            stackId,
+            thumbhash,
+            width,
+            height,
+            isEdited: true,
+          })
+          .execute();
+      }
+
+      await tx
+        .insertInto('asset_exif')
+        .values({
+          assetId: editAssetId,
+          make: sourceExif?.make ?? null,
+          model: sourceExif?.model ?? null,
+          lensModel: sourceExif?.lensModel ?? null,
+          fNumber: sourceExif?.fNumber ?? null,
+          focalLength: sourceExif?.focalLength ?? null,
+          iso: sourceExif?.iso ?? null,
+          exposureTime: sourceExif?.exposureTime ?? null,
+          dateTimeOriginal: sourceExif?.dateTimeOriginal ?? source.fileCreatedAt,
+          timeZone: sourceExif?.timeZone ?? null,
+          latitude: sourceExif?.latitude ?? null,
+          longitude: sourceExif?.longitude ?? null,
+          city: sourceExif?.city ?? null,
+          state: sourceExif?.state ?? null,
+          country: sourceExif?.country ?? null,
+          description: sourceExif?.description ?? '',
+          projectionType: null,
+          orientation: '1',
+          filmMode: null,
+          profileDescription: 'sRGB IEC61966-2.1',
+          colorspace: 'sRGB',
+          bitsPerSample: 8,
+          exifImageWidth: width,
+          exifImageHeight: height,
+          fileSizeInByte,
+        })
+        .onConflict((oc) =>
+          oc.column('assetId').doUpdateSet({
+            exifImageWidth: width,
+            exifImageHeight: height,
+            orientation: '1',
+            filmMode: null,
+            profileDescription: 'sRGB IEC61966-2.1',
+            colorspace: 'sRGB',
+            bitsPerSample: 8,
+            fileSizeInByte,
+          }),
+        )
+        .execute();
+      await tx
+        .insertInto('asset_job_status')
+        .values({
+          assetId: editAssetId,
+          metadataExtractedAt: now,
+          facesRecognizedAt: null,
+          duplicatesDetectedAt: null,
+          ocrAt: null,
+        })
+        .onConflict((oc) => oc.column('assetId').doUpdateSet({ metadataExtractedAt: now }))
+        .execute();
+
+      const previousFileSize = Number(existingExif?.fileSizeInByte ?? 0);
+      const quotaDelta = fileSizeInByte - previousFileSize;
+      if (quotaDelta !== 0) {
+        await tx
+          .updateTable('user')
+          .set({ quotaUsageInBytes: sql`greatest(0, "quotaUsageInBytes" + ${quotaDelta})`, updatedAt: now })
+          .where('id', '=', source.ownerId)
+          .execute();
+      }
+
+      const oldFiles = existingAsset
+        ? await tx
+            .selectFrom('asset_file')
+            .select(['id', 'path', 'type', 'isEdited', 'isProgressive', 'isTransparent'])
+            .where('assetId', '=', asUuid(editAssetId))
+            .where('isEdited', '=', true)
+            .execute()
+        : [];
+      const oldPaths = new Set(oldFiles.map(({ path }) => path));
+      if (existingAsset?.originalPath && existingAsset.originalPath !== fullSizeFile.path) {
+        oldPaths.add(existingAsset.originalPath);
+      }
+
+      if (files.length > 0) {
+        await tx
+          .insertInto('asset_file')
+          .values(files)
+          .onConflict((oc) =>
+            oc.columns(['assetId', 'type', 'isEdited']).doUpdateSet((eb) => ({
+              path: eb.ref('excluded.path'),
+              isProgressive: eb.ref('excluded.isProgressive'),
+              isTransparent: eb.ref('excluded.isTransparent'),
+            })),
+          )
+          .execute();
+      }
+      const currentFileTypes = new Set(files.map(({ type }) => type));
+      const obsoleteFiles = oldFiles.filter(({ type }) => !currentFileTypes.has(type));
+      if (obsoleteFiles.length > 0) {
+        await tx
+          .deleteFrom('asset_file')
+          .where(
+            'id',
+            'in',
+            obsoleteFiles.map(({ id }) => id),
+          )
+          .execute();
+      }
+      for (const file of files) {
+        oldPaths.delete(file.path);
+      }
+
+      await tx.deleteFrom('asset_edit').where('assetId', '=', asUuid(editAssetId)).execute();
+      await tx
+        .insertInto('asset_edit')
+        .values(
+          request.pendingEdits.map((edit, sequence) => ({
+            id: edit.id,
+            assetId: editAssetId,
+            sequence,
+            action: edit.action,
+            parameters: edit.parameters,
+          })),
+        )
+        .execute();
+
+      const publication = await tx
+        .updateTable('fuji_edit_asset')
+        .set({
+          status: 'ready',
+          pendingEdits: null,
+          requestedRevision: null,
+          publishedRevision: expectedRevision,
+          lastError: null,
+        })
+        .where('sourceAssetId', '=', source.id)
+        .where('requestedRevision', '=', expectedRevision)
+        .returning('sourceAssetId')
+        .executeTakeFirst();
+      if (!publication) {
+        throw new Error(`Fuji edit request ${expectedRevision} changed during publication`);
+      }
+      await tx.updateTable('stack').set({ updatedAt: now }).where('id', '=', stackId).execute();
+
+      const pathsToDelete = [...oldPaths];
+      const fujiPathsToDelete = pathsToDelete.filter((path) => isFujiRenderedPath(path) || isLegacyEditedPath(path));
+      const standardPathsToDelete = pathsToDelete.filter((path) => !fujiPathsToDelete.includes(path));
+      if (fujiPathsToDelete.length > 0) {
+        await tx
+          .insertInto('fuji_cleanup_outbox')
+          .values(fujiPathsToDelete.map((path) => ({ assetId: editAssetId, path, availableAt: now })))
+          .onConflict((oc) => oc.column('path').doUpdateSet({ assetId: editAssetId, availableAt: now }))
+          .execute();
+      }
+      if (uniqueReservedPaths.length > 0) {
+        await tx
+          .deleteFrom('fuji_cleanup_outbox')
+          .where('assetId', '=', asUuid(editAssetId))
+          .where('path', 'in', uniqueReservedPaths)
+          .execute();
+      }
+
+      return {
+        committed: true,
+        standardPathsToDelete,
+        fujiCleanupPending: fujiPathsToDelete.length > 0,
+        stackId,
+        stackCreated,
+        ownerId: source.ownerId,
+      };
+    });
+  }
+
+  /**
    * Atomically compare the ordered edit IDs, swap edited asset_file rows, and
    * transfer renderer-owned old paths to the durable cleanup outbox. The asset
    * row lock is shared with AssetEditRepository.replaceAll().
@@ -653,12 +1205,7 @@ export class AssetRepository {
         }
       }
 
-      const asset = await tx
-        .selectFrom('asset')
-        .select('id')
-        .where('id', '=', assetId)
-        .forUpdate()
-        .executeTakeFirst();
+      const asset = await tx.selectFrom('asset').select('id').where('id', '=', assetId).forUpdate().executeTakeFirst();
       if (!asset) {
         await releaseReservedPaths();
         return {
@@ -779,10 +1326,7 @@ export class AssetRepository {
    * sidecar call makes the final asset_file reference check authoritative with
    * respect to the CAS transaction above.
    */
-  async drainFujiCleanup(
-    cleanup: (paths: string[]) => Promise<void>,
-    limit = 64,
-  ): Promise<FujiCleanupDrainResult> {
+  async drainFujiCleanup(cleanup: (paths: string[]) => Promise<void>, limit = 64): Promise<FujiCleanupDrainResult> {
     return this.db.transaction().execute(async (tx) => {
       const rows = await tx
         .selectFrom('fuji_cleanup_outbox')
@@ -796,11 +1340,7 @@ export class AssetRepository {
 
       if (rows.length > 0) {
         const paths = rows.map(({ path }) => path);
-        const referenced = await tx
-          .selectFrom('asset_file')
-          .select('path')
-          .where('path', 'in', paths)
-          .execute();
+        const referenced = await tx.selectFrom('asset_file').select('path').where('path', 'in', paths).execute();
         const referencedPaths = new Set(referenced.map(({ path }) => path));
         const cleanupPaths = paths.filter((path) => !referencedPaths.has(path));
         if (cleanupPaths.length > 0) {

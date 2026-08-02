@@ -10,6 +10,7 @@
   import OnEvents from '$lib/components/OnEvents.svelte';
   import { AssetAction, ProjectionType } from '$lib/constants';
   import { activityManager } from '$lib/managers/activity-manager.svelte';
+  import { assetCacheManager } from '$lib/managers/AssetCacheManager.svelte';
   import { assetViewerManager } from '$lib/managers/asset-viewer-manager.svelte';
   import { authManager } from '$lib/managers/auth-manager.svelte';
   import { editManager, EditToolType } from '$lib/managers/edit/edit-manager.svelte';
@@ -25,6 +26,7 @@
   import { navigateToAsset } from '$lib/utils/asset-utils';
   import { handleError } from '$lib/utils/handle-error';
   import { navigate } from '$lib/utils/navigation';
+  import type { FujiDevelopedAsset } from '$lib/utils/fuji-develop';
   import { InvocationTracker } from '$lib/utils/invocationTracker';
   import { SlideshowHistory } from '$lib/utils/slideshow-history';
   import { toTimelineAsset } from '$lib/utils/timeline-util';
@@ -120,7 +122,7 @@
   };
 
   const refreshStack = async () => {
-    if (authManager.isSharedLink || !withStacked) {
+    if (authManager.isSharedLink) {
       return;
     }
 
@@ -368,6 +370,31 @@
     }
 
     onAction?.(action);
+  };
+
+  const handleFujiDeveloped = async ({ sourceAssetId, editAssetId }: FujiDevelopedAsset) => {
+    previewStackedAsset = undefined;
+
+    // The generated JPEG is a real stack member with its own URL. Fetch the
+    // canonical response after publication so its updatedAt cache token and
+    // stack association are both current.
+    assetCacheManager.invalidateAsset(sourceAssetId);
+    assetCacheManager.invalidateAsset(editAssetId);
+    const editAsset = await getAssetInfo({ id: editAssetId });
+
+    if (editAsset.stack) {
+      const updatedStack = await getStack({ id: editAsset.stack.id });
+      for (const stackedAsset of updatedStack.assets) {
+        assetCacheManager.invalidateAsset(stackedAsset.id);
+      }
+      await handleAction({ type: AssetAction.STACK, stack: updatedStack });
+    } else {
+      stack = null;
+    }
+
+    cursor.current = editAsset;
+    assetViewerManager.setAsset(editAsset);
+    await navigate({ targetRoute: 'current', assetId: editAsset.id });
   };
 
   let isFullScreen = $derived(!!fullscreenElement);
@@ -629,7 +656,7 @@
       translate="yes"
     >
       {#if showDetailPanel}
-        <DetailPanel {asset} currentAlbum={album} />
+        <DetailPanel {asset} {stack} currentAlbum={album} onFujiDeveloped={handleFujiDeveloped} />
       {:else if assetViewerManager.isShowEditor}
         <EditorPanel {asset} onClose={closeEditor} />
       {/if}

@@ -41,7 +41,8 @@ export interface Events {
   AppRestartV1: (event: AppRestartEvent) => void;
 
   MaintenanceStatusV1: (event: MaintenanceStatusResponseDto) => void;
-  AssetEditReadyV2: (data: { asset: SyncAssetV2; edit: SyncAssetEditV1[] }) => void;
+  AssetEditReadyV2: (data: { asset: SyncAssetV2; sourceAssetId?: string; edit: SyncAssetEditV1[] }) => void;
+  AssetEditFailedV1: (data: { assetId: string; sourceAssetId?: string; edit: SyncAssetEditV1[] }) => void;
 }
 
 const websocket: Socket<Events> = io({
@@ -110,8 +111,10 @@ export const waitForWebsocketEvent = <T extends keyof Events>(
   event: T,
   predicate?: (...args: Parameters<Events[T]>) => boolean,
   timeout: number = 10_000,
+  signal?: AbortSignal,
 ): Promise<Parameters<Events[T]>> => {
   return new Promise((resolve, reject) => {
+    const timer: { value?: ReturnType<typeof setTimeout> } = {};
     // @ts-expect-error: The typings are weird on this?
     const cleanup = websocketEvents.on(event, (...args: Parameters<Events[T]>) => {
       if (predicate && !predicate(...args)) {
@@ -119,12 +122,30 @@ export const waitForWebsocketEvent = <T extends keyof Events>(
       }
 
       cleanup();
-      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (timer.value) {
+        clearTimeout(timer.value);
+      }
       resolve(args);
     });
 
-    const timer = setTimeout(() => {
+    const onAbort = () => {
       cleanup();
+      if (timer.value) {
+        clearTimeout(timer.value);
+      }
+      reject(new DOMException('Websocket wait aborted', 'AbortError'));
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    timer.value = setTimeout(() => {
+      cleanup();
+      signal?.removeEventListener('abort', onAbort);
       reject(new Error(`Timeout waiting for event: ${event}`));
     }, timeout);
   });

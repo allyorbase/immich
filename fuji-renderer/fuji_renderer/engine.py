@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 from fuji_luts import DevelopSettings, parse_raf_metadata
 
 from . import pipeline
+from .paths import FUJI_EDITED_DERIVATIVE
 
 
 PROCESS_MODEL = "lightroom-pv2012-independent-v6"
@@ -193,6 +194,29 @@ def _fsync_file(path: Path) -> None:
         os.fsync(source.fileno())
 
 
+def _bind_full_size_jpeg_to_asset(jpeg_path: Path, final_path: Path) -> None:
+    """Give pixel-identical generated assets distinct, integrity-safe bytes.
+
+    Immich requires content checksums to be unique per owner. Different RAWs
+    can legitimately develop to identical pixels (for example, completely
+    clipped frames), so store the stable generated-asset UUID in a JPEG COM
+    segment before the server hashes the file. JPEG decoders ignore this
+    metadata and therefore the rendered pixels remain bit-for-bit identical.
+    """
+
+    match = FUJI_EDITED_DERIVATIVE.fullmatch(final_path.name)
+    if match is None or match.group("kind") != "fullsize":
+        raise ValueError("full-size Fuji output path has no generated asset identity")
+
+    encoded = jpeg_path.read_bytes()
+    if not encoded.startswith(b"\xff\xd8"):
+        raise ValueError("full-size Fuji output is not a JPEG")
+
+    payload = f"Immich-Fuji-Edit-ID={match.group('asset')}".encode("ascii")
+    comment = b"\xff\xfe" + (len(payload) + 2).to_bytes(2, "big") + payload
+    jpeg_path.write_bytes(encoded[:2] + comment + encoded[2:])
+
+
 def _resize_long_edge(source: Image.Image, size: int) -> Image.Image:
     longest = max(source.size)
     if longest <= size:
@@ -311,6 +335,7 @@ def stage_render(
             ),
             image_transform=_spatial_transform(spatial_edits),
         )
+        _bind_full_size_jpeg_to_asset(staged_paths["fullSize"], full_size_path)
         _fsync_file(staged_paths["fullSize"])
 
         with Image.open(staged_paths["fullSize"]) as encoded:

@@ -21,7 +21,13 @@ import {
   mapStats,
 } from 'src/dtos/asset.dto';
 import { AuthDto } from 'src/dtos/auth.dto';
-import { AssetEditAction, AssetEditActionItem, AssetEditsCreateDto, AssetEditsResponseDto } from 'src/dtos/editing.dto';
+import {
+  AssetEditAction,
+  AssetEditActionItem,
+  AssetEditsCreateDto,
+  AssetEditsResponseDto,
+  PersistedAssetEditActionItem,
+} from 'src/dtos/editing.dto';
 import { AssetOcrResponseDto } from 'src/dtos/ocr.dto';
 import {
   AssetFileType,
@@ -51,12 +57,19 @@ import { mimeTypes } from 'src/utils/mime-types';
 import { transformOcrBoundingBox } from 'src/utils/transform';
 
 const requireFujiRenderer = () => {
-  if (
-    process.env.IMMICH_FUJI_RENDERER_ENABLED !== 'true' ||
-    !process.env.IMMICH_FUJI_RENDERER_URL?.trim()
-  ) {
+  if (process.env.IMMICH_FUJI_RENDERER_ENABLED !== 'true' || !process.env.IMMICH_FUJI_RENDERER_URL?.trim()) {
     throw new ServiceUnavailableException('Fuji RAW renderer is not enabled');
   }
+};
+
+const isSupportedFujiRaw = (asset: { originalFileName: string; make?: string | null; model?: string | null }) => {
+  const cameraModel = asset.model?.trim().toUpperCase();
+  return (
+    mimeTypes.isRaw(asset.originalFileName) &&
+    asset.originalFileName.toLowerCase().endsWith('.raf') &&
+    asset.make?.trim().toUpperCase() === 'FUJIFILM' &&
+    (cameraModel === 'X-T5' || cameraModel === 'X100VI')
+  );
 };
 
 @Injectable()
@@ -550,16 +563,169 @@ export class AssetService extends BaseService {
 
   async getAssetEdits(auth: AuthDto, id: string): Promise<AssetEditsResponseDto> {
     await this.requireAccess({ auth, permission: Permission.AssetRead, ids: [id] });
-    const edits = await this.assetEditRepository.getAll(id);
+
+    // The sidebar may be opened on the RAF, the generated JPEG, or the
+    // camera-authored JPEG in their stack. Return the exact published Fuji
+    // edit target when one exists, without exposing a pending recipe whose
+    // pixels have not committed yet.
+    const directFujiEdit =
+      (await this.assetRepository.getFujiEditByEditAssetId(id)) ??
+      (await this.assetRepository.getFujiEditBySourceAssetId(id));
+    let fujiEdit = directFujiEdit;
+    if (!fujiEdit) {
+      const current = await this.assetRepository.getById(id, { stack: { assets: true } });
+      const candidateIds = new Set<string>();
+      if (current?.stack) {
+        candidateIds.add(current.stack.primaryAssetId);
+        for (const asset of current.stack.assets ?? []) {
+          candidateIds.add(asset.id);
+        }
+      }
+      const candidateMatches = await Promise.all(
+        [...candidateIds].map((assetId) => this.assetRepository.getFujiEditBySourceAssetId(assetId)),
+      );
+      const matches = candidateMatches.filter((match): match is NonNullable<typeof match> => match !== undefined);
+      if (matches.length === 1) {
+        fujiEdit = matches[0];
+      }
+    }
+
+    const editAssetId = fujiEdit?.editAssetId ?? id;
+    const edits = await this.assetEditRepository.getAll(editAssetId);
 
     return {
-      assetId: id,
+      assetId: editAssetId,
       edits,
     };
   }
 
+  /**
+   * Resolve the immutable RAF behind either the RAF itself, its generated edit
+   * JPEG, or another member of the same stack. Ambiguous multi-RAW stacks are
+   * rejected instead of silently editing the wrong photograph.
+   */
+  private async resolveFujiSource(id: string) {
+    const linkedEdit = await this.assetRepository.getFujiEditByEditAssetId(id);
+    if (linkedEdit) {
+      const source = await this.assetRepository.getForEdit(linkedEdit.sourceAssetId);
+      if (!source) {
+        throw new BadRequestException('Fuji RAW source was not found');
+      }
+      return { id: linkedEdit.sourceAssetId, asset: source };
+    }
+
+    const current = await this.assetRepository.getById(id, { stack: { assets: true } });
+    if (!current) {
+      throw new BadRequestException('Asset not found');
+    }
+
+    const candidateIds = new Set<string>([id]);
+    if (current.stack) {
+      candidateIds.add(current.stack.primaryAssetId);
+      for (const asset of current.stack.assets ?? []) {
+        candidateIds.add(asset.id);
+      }
+    }
+
+    const candidateAssets = await Promise.all(
+      [...candidateIds].map(async (candidateId) => {
+        const asset = await this.assetRepository.getForEdit(candidateId);
+        return asset ? { id: candidateId, asset } : null;
+      }),
+    );
+    const candidates = candidateAssets.filter(
+      (candidate): candidate is NonNullable<typeof candidate> => candidate !== null,
+    );
+
+    const currentCandidate = candidates.find((candidate) => candidate.id === id);
+    if (currentCandidate && isSupportedFujiRaw(currentCandidate.asset)) {
+      return currentCandidate;
+    }
+
+    const rawCandidates = candidates.filter((candidate) => isSupportedFujiRaw(candidate.asset));
+    if (rawCandidates.length === 0) {
+      throw new BadRequestException('This asset is not stacked with a supported Fujifilm RAW file');
+    }
+    if (rawCandidates.length > 1) {
+      throw new BadRequestException('This stack contains multiple supported Fujifilm RAW files');
+    }
+    return rawCandidates[0];
+  }
+
+  private async editFujiAsset(
+    auth: AuthDto,
+    requestedAssetId: string,
+    edits: AssetEditActionItem[],
+  ): Promise<AssetEditsResponseDto> {
+    requireFujiRenderer();
+
+    const source = await this.resolveFujiSource(requestedAssetId);
+    await this.requireAccess({ auth, permission: Permission.AssetEditCreate, ids: [source.id] });
+
+    const asset = source.asset;
+    if (!isSupportedFujiRaw(asset)) {
+      throw new BadRequestException('Fuji development is only supported for Fujifilm X-T5 and X100VI RAF files');
+    }
+    if (asset.type !== AssetType.Image) {
+      throw new BadRequestException('Only images can be edited');
+    }
+    if (asset.livePhotoVideoId) {
+      throw new BadRequestException('Editing live photos is not supported');
+    }
+    if (isPanorama(asset)) {
+      throw new BadRequestException('Editing panorama images is not supported');
+    }
+    if (asset.isOffline) {
+      throw new BadRequestException('Offline assets cannot be developed');
+    }
+
+    const crop = edits.find((edit) => edit.action === AssetEditAction.Crop);
+    if (crop) {
+      if (edits[0].action !== AssetEditAction.Crop) {
+        throw new BadRequestException('Crop action must be the first edit action');
+      }
+      const { width: assetWidth, height: assetHeight } = getDimensions(asset);
+      if (!assetWidth || !assetHeight) {
+        throw new BadRequestException('Asset dimensions are not available for editing');
+      }
+      const { x, y, width, height } = crop.parameters;
+      if (x + width > assetWidth || y + height > assetHeight) {
+        throw new BadRequestException('Crop parameters are out of bounds');
+      }
+    }
+
+    const pendingEdits: PersistedAssetEditActionItem[] = edits.map((edit) => ({
+      id: this.cryptoRepository.randomUUID(),
+      ...edit,
+    })) as PersistedAssetEditActionItem[];
+    const revision = getAssetEditRevision(pendingEdits);
+    const request = await this.assetRepository.requestFujiEdit({
+      sourceAssetId: source.id,
+      proposedEditAssetId: this.cryptoRepository.randomUUID(),
+      pendingEdits,
+      requestedRevision: revision,
+    });
+
+    await this.jobRepository.queue({
+      name: JobName.AssetEditThumbnailGeneration,
+      data: {
+        id: request.editAssetId,
+        fujiSourceId: source.id,
+        revision,
+        cleanupFuji: true,
+      },
+    });
+
+    return { assetId: request.editAssetId, edits: pendingEdits };
+  }
+
   async editAsset(auth: AuthDto, id: string, dto: AssetEditsCreateDto): Promise<AssetEditsResponseDto> {
     await this.requireAccess({ auth, permission: Permission.AssetEditCreate, ids: [id] });
+
+    const edits = dto.edits as AssetEditActionItem[];
+    if (edits.some((edit) => edit.action === AssetEditAction.FujiDevelop)) {
+      return this.editFujiAsset(auth, id, edits);
+    }
 
     const asset = await this.assetRepository.getForEdit(id);
     if (!asset) {
@@ -593,26 +759,6 @@ export class AssetService extends BaseService {
       throw new BadRequestException('Asset dimensions are not available for editing');
     }
 
-    const edits = dto.edits as AssetEditActionItem[];
-    const fujiDevelop = edits.find((edit) => edit.action === AssetEditAction.FujiDevelop);
-    if (fujiDevelop) {
-      if (!mimeTypes.isRaw(asset.originalFileName) || !asset.originalFileName.toLowerCase().endsWith('.raf')) {
-        throw new BadRequestException('Fuji development is only supported for RAF files');
-      }
-
-      const cameraModel = asset.model?.trim().toUpperCase();
-      if (
-        asset.make?.trim().toUpperCase() !== 'FUJIFILM' ||
-        (cameraModel !== 'X-T5' && cameraModel !== 'X100VI')
-      ) {
-        throw new BadRequestException('Fuji development is only supported for Fujifilm X-T5 and X100VI RAW files');
-      }
-
-      if (asset.isOffline) {
-        throw new BadRequestException('Offline assets cannot be developed');
-      }
-    }
-
     const crop = edits.find((e) => e.action === AssetEditAction.Crop);
     if (crop) {
       if (edits[0].action !== AssetEditAction.Crop) {
@@ -634,7 +780,7 @@ export class AssetService extends BaseService {
 
     const previousEdits = await this.assetEditRepository.getAll(id);
     const previousHasFujiDevelop = previousEdits.some((edit) => edit.action === AssetEditAction.FujiDevelop);
-    const cleanupFuji = previousHasFujiDevelop || !!fujiDevelop;
+    const cleanupFuji = previousHasFujiDevelop;
     if (cleanupFuji) {
       requireFujiRenderer();
     }

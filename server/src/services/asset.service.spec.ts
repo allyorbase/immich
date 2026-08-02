@@ -6,6 +6,7 @@ import {
   FujiDevelopParameters,
   FujiDevelopProcessModel,
   FujiProfileSlug,
+  PersistedAssetEditActionItem,
 } from 'src/dtos/editing.dto';
 import { AssetFileType, AssetMetadataKey, AssetStatus, AssetType, AssetVisibility, JobName, JobStatus } from 'src/enum';
 import { AssetStats } from 'src/repositories/asset.repository';
@@ -804,6 +805,7 @@ describe(AssetService.name, () => {
       async ({ originalFileName, make, model, isOffline }) => {
         const asset = AssetFactory.from({ originalFileName, isOffline }).exif({ make, model }).build();
         mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+        mocks.asset.getById.mockResolvedValue(asset as never);
         mocks.asset.getForEdit.mockResolvedValue({
           type: asset.type,
           livePhotoVideoId: asset.livePhotoVideoId,
@@ -817,25 +819,33 @@ describe(AssetService.name, () => {
           make,
           model,
         });
+        process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+        process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
 
-        await expect(
-          sut.editAsset(authStub.admin, asset.id, {
-            edits: [{ action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters }],
-          }),
-        ).rejects.toBeInstanceOf(BadRequestException);
-        expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+        try {
+          await expect(
+            sut.editAsset(authStub.admin, asset.id, {
+              edits: [{ action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters }],
+            }),
+          ).rejects.toBeInstanceOf(BadRequestException);
+          expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+        } finally {
+          delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+          delete process.env.IMMICH_FUJI_RENDERER_URL;
+        }
       },
     );
 
     it.each(['X-T5', 'X100VI'])(
-      'queues a revisioned Fuji development job for an online %s RAF',
+      'stages a dedicated edit JPEG request without writing edits to the online %s RAF',
       async (model) => {
-        const asset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
-          .exif({ make: 'FUJIFILM', model })
-          .build();
+        const asset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' }).exif({ make: 'FUJIFILM', model }).build();
         const edit = { action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters } as const;
-        const persistedEdits = [{ id: newUuid(), ...edit }];
+        const editAssetId = newUuid();
+        const pendingEdits = [{ id: newUuid(), ...edit }];
+        const revision = getAssetEditRevision(pendingEdits);
         mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+        mocks.asset.getById.mockResolvedValue(asset as never);
         mocks.asset.getForEdit.mockResolvedValue({
           type: asset.type,
           livePhotoVideoId: asset.livePhotoVideoId,
@@ -850,18 +860,37 @@ describe(AssetService.name, () => {
           model: asset.exifInfo.model,
         });
         mocks.assetEdit.getAll.mockResolvedValue([]);
-        mocks.assetEdit.replaceAll.mockResolvedValue(persistedEdits);
+        mocks.crypto.randomUUID.mockReturnValueOnce(pendingEdits[0].id).mockReturnValueOnce(editAssetId);
+        mocks.asset.requestFujiEdit.mockResolvedValue({
+          sourceAssetId: asset.id,
+          editAssetId,
+          pendingEdits,
+          requestedRevision: revision,
+          publishedRevision: null,
+          status: 'pending',
+          lastError: null,
+          updateId: newUuid(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
         process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
         process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
 
         try {
           await expect(sut.editAsset(authStub.admin, asset.id, { edits: [edit] })).resolves.toEqual({
-            assetId: asset.id,
-            edits: persistedEdits,
+            assetId: editAssetId,
+            edits: pendingEdits,
           });
+          expect(mocks.asset.requestFujiEdit).toHaveBeenCalledWith({
+            sourceAssetId: asset.id,
+            proposedEditAssetId: editAssetId,
+            pendingEdits,
+            requestedRevision: revision,
+          });
+          expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
           expect(mocks.job.queue).toHaveBeenCalledWith({
             name: JobName.AssetEditThumbnailGeneration,
-            data: { id: asset.id, revision: getAssetEditRevision(persistedEdits), cleanupFuji: true },
+            data: { id: editAssetId, fujiSourceId: asset.id, revision, cleanupFuji: true },
           });
         } finally {
           delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
@@ -869,6 +898,232 @@ describe(AssetService.name, () => {
         }
       },
     );
+
+    it('targets the RAW when Fuji development is applied from another member of its stack', async () => {
+      const stackId = newUuid();
+      const viewedJpeg = AssetFactory.from({ originalFileName: 'DXT00001.JPG', stackId }).exif().build();
+      const source = AssetFactory.from({ originalFileName: 'DXT00001.RAF', ownerId: viewedJpeg.ownerId, stackId })
+        .exif({ make: 'FUJIFILM', model: 'X-T5' })
+        .build();
+      const editAssetId = newUuid();
+      const requestedEdit = { action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters } as const;
+      const pendingEdits = [{ id: newUuid(), ...requestedEdit }];
+      const requestedRevision = getAssetEditRevision(pendingEdits);
+
+      mocks.access.asset.checkOwnerAccess
+        .mockResolvedValueOnce(new Set([viewedJpeg.id]))
+        .mockResolvedValueOnce(new Set([source.id]));
+      mocks.asset.getFujiEditByEditAssetId.mockResolvedValue(undefined);
+      mocks.asset.getById.mockResolvedValue({
+        ...viewedJpeg,
+        stack: {
+          id: stackId,
+          ownerId: viewedJpeg.ownerId,
+          primaryAssetId: viewedJpeg.id,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          updateId: newUuid(),
+          assets: [viewedJpeg, source],
+        },
+      } as never);
+      mocks.asset.getForEdit.mockImplementation((id) => {
+        const candidate = id === source.id ? source : viewedJpeg;
+        return Promise.resolve({
+          type: candidate.type,
+          livePhotoVideoId: candidate.livePhotoVideoId,
+          originalPath: candidate.originalPath,
+          originalFileName: candidate.originalFileName,
+          isOffline: false,
+          exifImageWidth: candidate.exifInfo.exifImageWidth,
+          exifImageHeight: candidate.exifInfo.exifImageHeight,
+          orientation: candidate.exifInfo.orientation,
+          projectionType: candidate.exifInfo.projectionType,
+          make: candidate.exifInfo.make,
+          model: candidate.exifInfo.model,
+        });
+      });
+      mocks.crypto.randomUUID.mockReturnValueOnce(pendingEdits[0].id).mockReturnValueOnce(editAssetId);
+      mocks.asset.requestFujiEdit.mockResolvedValue({
+        sourceAssetId: source.id,
+        editAssetId,
+        pendingEdits,
+        requestedRevision,
+        publishedRevision: null,
+        status: 'pending',
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+
+      try {
+        await expect(sut.editAsset(authStub.admin, viewedJpeg.id, { edits: [requestedEdit] })).resolves.toEqual({
+          assetId: editAssetId,
+          edits: pendingEdits,
+        });
+
+        expect(mocks.asset.requestFujiEdit).toHaveBeenCalledWith({
+          sourceAssetId: source.id,
+          proposedEditAssetId: editAssetId,
+          pendingEdits,
+          requestedRevision,
+        });
+        expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+        expect(mocks.job.queue).toHaveBeenCalledWith({
+          name: JobName.AssetEditThumbnailGeneration,
+          data: { id: editAssetId, fujiSourceId: source.id, revision: requestedRevision, cleanupFuji: true },
+        });
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+      }
+    });
+
+    it('refuses to guess when a non-RAW stack member has multiple supported RAW sources', async () => {
+      const stackId = newUuid();
+      const viewedJpeg = AssetFactory.from({ originalFileName: 'DXT00001.JPG', stackId }).exif().build();
+      const rawAssets = ['DXT00001.RAF', 'DXT00001-2.RAF'].map((originalFileName) =>
+        AssetFactory.from({ originalFileName, ownerId: viewedJpeg.ownerId, stackId })
+          .exif({ make: 'FUJIFILM', model: 'X-T5' })
+          .build(),
+      );
+
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([viewedJpeg.id]));
+      mocks.asset.getFujiEditByEditAssetId.mockResolvedValue(undefined);
+      mocks.asset.getById.mockResolvedValue({
+        ...viewedJpeg,
+        stack: {
+          id: stackId,
+          ownerId: viewedJpeg.ownerId,
+          primaryAssetId: viewedJpeg.id,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          updateId: newUuid(),
+          assets: [viewedJpeg, ...rawAssets],
+        },
+      } as never);
+      mocks.asset.getForEdit.mockImplementation((id) => {
+        const candidate = rawAssets.find((asset) => asset.id === id) ?? viewedJpeg;
+        return Promise.resolve({
+          type: candidate.type,
+          livePhotoVideoId: candidate.livePhotoVideoId,
+          originalPath: candidate.originalPath,
+          originalFileName: candidate.originalFileName,
+          isOffline: false,
+          exifImageWidth: candidate.exifInfo.exifImageWidth,
+          exifImageHeight: candidate.exifInfo.exifImageHeight,
+          orientation: candidate.exifInfo.orientation,
+          projectionType: candidate.exifInfo.projectionType,
+          make: candidate.exifInfo.make,
+          model: candidate.exifInfo.model,
+        });
+      });
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+
+      try {
+        await expect(
+          sut.editAsset(authStub.admin, viewedJpeg.id, {
+            edits: [{ action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters }],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.asset.requestFujiEdit).not.toHaveBeenCalled();
+        expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+        expect(mocks.job.queue).not.toHaveBeenCalled();
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+      }
+    });
+
+    it('stages a Fuji rerender without replacing the JPEG recipe that is currently published', async () => {
+      const source = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
+        .exif({ make: 'FUJIFILM', model: 'X-T5' })
+        .build();
+      const editAssetId = newUuid();
+      const publishedEdits: PersistedAssetEditActionItem[] = [
+        {
+          id: newUuid(),
+          action: AssetEditAction.FujiDevelop,
+          parameters: fujiDevelopParameters,
+        },
+      ];
+      const requestedEdit = {
+        action: AssetEditAction.FujiDevelop,
+        parameters: { ...fujiDevelopParameters, profileSlug: FujiProfileSlug.RealaAceV2 },
+      } as const;
+      const pendingEdits = [{ id: newUuid(), ...requestedEdit }];
+      const requestedRevision = getAssetEditRevision(pendingEdits);
+
+      mocks.access.asset.checkOwnerAccess
+        .mockResolvedValueOnce(new Set([editAssetId]))
+        .mockResolvedValueOnce(new Set([source.id]));
+      mocks.asset.getFujiEditByEditAssetId.mockResolvedValue({
+        sourceAssetId: source.id,
+        editAssetId,
+        pendingEdits: null,
+        requestedRevision: null,
+        publishedRevision: getAssetEditRevision(publishedEdits),
+        status: 'ready',
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      mocks.asset.getForEdit.mockResolvedValue({
+        type: source.type,
+        livePhotoVideoId: source.livePhotoVideoId,
+        originalPath: source.originalPath,
+        originalFileName: source.originalFileName,
+        isOffline: false,
+        exifImageWidth: source.exifInfo.exifImageWidth,
+        exifImageHeight: source.exifInfo.exifImageHeight,
+        orientation: source.exifInfo.orientation,
+        projectionType: source.exifInfo.projectionType,
+        make: source.exifInfo.make,
+        model: source.exifInfo.model,
+      });
+      mocks.assetEdit.getAll.mockResolvedValue(publishedEdits);
+      mocks.crypto.randomUUID.mockReturnValueOnce(pendingEdits[0].id).mockReturnValueOnce(editAssetId);
+      mocks.asset.requestFujiEdit.mockResolvedValue({
+        sourceAssetId: source.id,
+        editAssetId,
+        pendingEdits,
+        requestedRevision,
+        publishedRevision: getAssetEditRevision(publishedEdits),
+        status: 'pending',
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+
+      try {
+        await expect(sut.editAsset(authStub.admin, editAssetId, { edits: [requestedEdit] })).resolves.toEqual({
+          assetId: editAssetId,
+          edits: pendingEdits,
+        });
+
+        expect(mocks.asset.requestFujiEdit).toHaveBeenCalledWith({
+          sourceAssetId: source.id,
+          proposedEditAssetId: editAssetId,
+          pendingEdits,
+          requestedRevision,
+        });
+        expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+        expect(mocks.job.queue).toHaveBeenCalledWith({
+          name: JobName.AssetEditThumbnailGeneration,
+          data: { id: editAssetId, fujiSourceId: source.id, revision: requestedRevision, cleanupFuji: true },
+        });
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+      }
+    });
 
     it('keeps Fuji cleanup enabled when replacing Fuji development with standard edits', async () => {
       const asset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
