@@ -159,9 +159,9 @@ export const fujiDevelopSignature = (parameters: FujiDevelopParameters): string 
 export const getAsShotFujiProfileSlug = (filmMode: string | null | undefined): FujiFilmSimulationSlug =>
   (filmMode && getFilmSimulationGraphic(filmMode)?.slug) || 'provia-standard';
 
-export const isFujiXt5RawAsset = (asset: AssetResponseDto): boolean => {
+export const isSupportedFujiRawAsset = (asset: AssetResponseDto): boolean => {
   const extension = getFilenameExtension(asset.originalFileName) || getFilenameExtension(asset.originalPath);
   const make = asset.exifInfo?.make?.trim().toUpperCase();
   const model = asset.exifInfo?.model?.trim().toUpperCase();
-  return extension === 'raf' && make === 'FUJIFILM' && model === 'X-T5';
+  return extension === 'raf' && make === 'FUJIFILM' && (model === 'X-T5' || model === 'X100VI');
 };

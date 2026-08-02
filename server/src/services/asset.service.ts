@@ -600,8 +600,12 @@ export class AssetService extends BaseService {
         throw new BadRequestException('Fuji development is only supported for RAF files');
       }
 
-      if (asset.make?.trim().toUpperCase() !== 'FUJIFILM' || asset.model?.trim().toUpperCase() !== 'X-T5') {
-        throw new BadRequestException('Fuji development is only supported for Fujifilm X-T5 RAW files');
+      const cameraModel = asset.model?.trim().toUpperCase();
+      if (
+        asset.make?.trim().toUpperCase() !== 'FUJIFILM' ||
+        (cameraModel !== 'X-T5' && cameraModel !== 'X100VI')
+      ) {
+        throw new BadRequestException('Fuji development is only supported for Fujifilm X-T5 and X100VI RAW files');
       }
 
       if (asset.isOffline) {

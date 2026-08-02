@@ -1,4 +1,4 @@
-"""Independent Fujifilm X-T5 RAW rendering service."""
+"""Independent Fujifilm X-T5 and X100VI RAW rendering service."""
 
 from .engine import PROFILE_SPECS, RENDERER_RELEASE, RENDERER_VERSION
 

@@ -56,6 +56,12 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=2G
+    healthcheck:
+      test: ['CMD', 'python', '-m', 'fuji_renderer.healthcheck']
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
     security_opt:
       - no-new-privileges:true
     cap_drop:
