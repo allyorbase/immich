@@ -7,6 +7,7 @@ import { ArgsOf } from 'src/repositories/event.repository';
 import { BaseService } from 'src/services/base.service';
 import { JobItem } from 'src/types';
 import { hexOrBufferToBase64 } from 'src/utils/bytes';
+import { getAssetEditRevision } from 'src/utils/editor';
 
 const asJobItem = (dto: JobCreateDto): JobItem => {
   switch (dto.name) {
@@ -93,6 +94,13 @@ export class JobService extends BaseService {
       }
     } catch (error: Error | any) {
       await this.eventRepository.emit('JobError', { job, error });
+      // Most Immich handlers historically report failures without asking
+      // BullMQ to retry. Fuji cleanup is backed by a durable DB outbox and is
+      // intentionally different: preserving the thrown error activates its
+      // explicit attempts/backoff policy while leaving every path in the DB.
+      if (job.name === JobName.FujiFileCleanup) {
+        throw error;
+      }
     } finally {
       await this.eventRepository.emit('JobComplete', queueName, job);
     }
@@ -135,6 +143,10 @@ export class JobService extends BaseService {
       case JobName.AssetEditThumbnailGeneration: {
         const asset = await this.assetRepository.getById(item.data.id);
         const edits = await this.assetEditRepository.getWithSyncInfo(item.data.id);
+
+        if (item.data.revision && getAssetEditRevision(edits) !== item.data.revision) {
+          break;
+        }
 
         if (asset) {
           this.websocketRepository.clientSend('AssetEditReadyV2', asset.ownerId, {

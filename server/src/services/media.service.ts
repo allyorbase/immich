@@ -4,7 +4,11 @@ import { FACE_THUMBNAIL_SIZE, JOBS_ASSET_PAGINATION_SIZE } from 'src/constants';
 import { ImagePathOptions, StorageCore, ThumbnailPathEntity } from 'src/cores/storage.core';
 import { AssetFile } from 'src/database';
 import { OnEvent, OnJob } from 'src/decorators';
-import { AssetEditAction, CropParameters } from 'src/dtos/editing.dto';
+import {
+  AssetEditAction,
+  CropParameters,
+  FujiDevelopParametersSchema,
+} from 'src/dtos/editing.dto';
 import { SystemConfigFFmpegDto } from 'src/dtos/system-config.dto';
 import {
   AssetFileType,
@@ -27,6 +31,7 @@ import {
 } from 'src/enum';
 import { AssetJobRepository } from 'src/repositories/asset-job.repository';
 import { BoundingBox } from 'src/repositories/machine-learning.repository';
+import { getFujiRendererTimeout } from 'src/repositories/media.repository';
 import { BaseService } from 'src/services/base.service';
 import {
   AudioStreamInfo,
@@ -40,11 +45,19 @@ import {
   VideoStreamInfo,
 } from 'src/types';
 import { getAssetFile, getDimensions } from 'src/utils/asset.util';
-import { checkFaceVisibility, checkOcrVisibility } from 'src/utils/editor';
+import {
+  checkFaceVisibility,
+  checkOcrVisibility,
+  getAssetEditRevision,
+  getSpatialAssetEdits,
+} from 'src/utils/editor';
+import { getFujiRevisionPath, isFujiRenderedPath, isLegacyEditedPath } from 'src/utils/fuji';
 import { BaseConfig, ThumbnailConfig } from 'src/utils/media';
 import { mimeTypes } from 'src/utils/mime-types';
 import { clamp } from 'src/utils/misc';
 import { getOutputDimensions } from 'src/utils/transform';
+
+const FUJI_RENDER_CLEANUP_GRACE_MS = 5 * 60 * 1000;
 
 interface UpsertFileOptions {
   assetId: string;
@@ -171,7 +184,20 @@ export class MediaService extends BaseService {
   }
 
   @OnJob({ name: JobName.AssetEditThumbnailGeneration, queue: QueueName.Editor })
-  async handleAssetEditThumbnailGeneration({ id }: JobOf<JobName.AssetEditThumbnailGeneration>): Promise<JobStatus> {
+  async handleAssetEditThumbnailGeneration(job: JobOf<JobName.AssetEditThumbnailGeneration>): Promise<JobStatus> {
+    const { id } = job;
+    const currentEdits = await this.assetEditRepository.getAll(id);
+    const currentRevision = getAssetEditRevision(currentEdits);
+    job.revision ??= currentRevision;
+    if (job.revision !== currentRevision) {
+      this.logger.debug(`Skipping stale edit render for asset ${id}`);
+      return JobStatus.Skipped;
+    }
+
+    if (currentEdits.some((edit) => edit.action === AssetEditAction.FujiDevelop)) {
+      job.cleanupFuji = true;
+    }
+
     const asset = await this.assetJobRepository.getForGenerateThumbnailJob(id);
     const config = await this.getConfig({ withCache: true });
 
@@ -180,11 +206,11 @@ export class MediaService extends BaseService {
       return JobStatus.Failed;
     }
 
-    const generated = await this.generateEditedThumbnails(asset, config);
-    await this.syncFiles(
-      asset.files.filter((file) => file.isEdited),
-      generated?.files ?? [],
-    );
+    const editSnapshot = { ...asset, edits: currentEdits };
+    const generated = await this.generateEditedThumbnails(editSnapshot, config, job.revision);
+    if (generated?.isStale) {
+      return JobStatus.Skipped;
+    }
 
     let thumbhash: Buffer | undefined = generated?.thumbhash;
     if (!thumbhash) {
@@ -199,14 +225,29 @@ export class MediaService extends BaseService {
       });
     }
 
-    if (!asset.thumbhash || Buffer.compare(asset.thumbhash, thumbhash) !== 0) {
-      await this.assetRepository.update({ id: asset.id, thumbhash });
+    const fullsizeDimensions = generated?.fullsizeDimensions ?? getDimensions(asset.exifInfo!);
+    const reservedFujiPaths =
+      generated && 'reservedFujiPaths' in generated ? (generated.reservedFujiPaths as string[]) : [];
+    const committed = await this.commitEditedGeneration({
+      asset: editSnapshot,
+      expectedEditIds: currentEdits.map(({ id: editId }) => editId),
+      files: generated?.files ?? [],
+      reservedFujiPaths,
+      deleteLegacyWithFujiRenderer: job.cleanupFuji === true,
+      thumbhash,
+      fullsizeDimensions,
+      revision: job.revision,
+    });
+    if (committed) {
+      return JobStatus.Success;
     }
 
-    const fullsizeDimensions = generated?.fullsizeDimensions ?? getDimensions(asset.exifInfo!);
-    await this.assetRepository.update({ id: asset.id, ...fullsizeDimensions });
-
-    return JobStatus.Success;
+    // A stale job is safe to acknowledge: a newer revision owns publication.
+    // If the requested revision is still current, however, publication failed
+    // for another reason (for example, a missing render-output reservation).
+    // Report that as a failure so JobService cannot emit AssetEditReadyV2 for
+    // derivatives that were never committed.
+    return (await this.isEditRevisionCurrent(id, job.revision)) ? JobStatus.Failed : JobStatus.Skipped;
   }
 
   @OnJob({ name: JobName.AssetGenerateThumbnails, queue: QueueName.ThumbnailGeneration })
@@ -236,17 +277,43 @@ export class MediaService extends BaseService {
       return JobStatus.Skipped;
     }
 
-    const editedGenerated = await this.generateEditedThumbnails(asset, config);
-    if (editedGenerated) {
-      generated.files.push(...editedGenerated.files);
+    const queriedHasFujiDevelop = asset.edits.some((edit) => edit.action === AssetEditAction.FujiDevelop);
+    const persistedEdits = await this.assetEditRepository.getAll(asset.id);
+    const editSnapshot = { ...asset, edits: persistedEdits };
+    const hasFujiDevelop = persistedEdits.some((edit) => edit.action === AssetEditAction.FujiDevelop);
+    const cleanupFuji = queriedHasFujiDevelop || hasFujiDevelop;
+    const editRevision = getAssetEditRevision(persistedEdits);
+    const editedGenerated = await this.generateEditedThumbnails(editSnapshot, config, editRevision);
+    await this.syncFiles(
+      asset.files.filter((file) => !file.isEdited),
+      generated.files.filter((file) => !file.isEdited),
+    );
+
+    if (persistedEdits.length === 0 && !asset.files.some((file) => file.isEdited)) {
+      if (!asset.thumbhash || Buffer.compare(asset.thumbhash, generated.thumbhash) !== 0) {
+        await this.assetRepository.update({ id: asset.id, thumbhash: generated.thumbhash });
+      }
+      return JobStatus.Success;
     }
 
-    await this.syncFiles(asset.files, generated.files);
-    const thumbhash = editedGenerated?.thumbhash || generated.thumbhash;
-
-    if (!asset.thumbhash || Buffer.compare(asset.thumbhash, thumbhash) !== 0) {
-      await this.assetRepository.update({ id: asset.id, thumbhash });
+    if (editedGenerated?.isStale) {
+      return JobStatus.Success;
     }
+
+    const reservedFujiPaths =
+      editedGenerated && 'reservedFujiPaths' in editedGenerated
+        ? (editedGenerated.reservedFujiPaths as string[])
+        : [];
+    await this.commitEditedGeneration({
+      asset: editSnapshot,
+      expectedEditIds: persistedEdits.map(({ id: editId }) => editId),
+      files: editedGenerated?.files ?? [],
+      reservedFujiPaths,
+      deleteLegacyWithFujiRenderer: cleanupFuji,
+      thumbhash: editedGenerated?.thumbhash ?? generated.thumbhash,
+      fullsizeDimensions: editedGenerated?.fullsizeDimensions ?? generated.fullsizeDimensions,
+      revision: editRevision,
+    });
 
     return JobStatus.Success;
   }
@@ -789,9 +856,62 @@ export class MediaService extends BaseService {
     return extractedSize >= targetSize;
   }
 
+  private async commitEditedGeneration({
+    asset,
+    expectedEditIds,
+    files,
+    reservedFujiPaths,
+    deleteLegacyWithFujiRenderer,
+    thumbhash,
+    fullsizeDimensions,
+    revision,
+  }: {
+    asset: ThumbnailAsset;
+    expectedEditIds: string[];
+    files: UpsertFileOptions[];
+    reservedFujiPaths: string[];
+    deleteLegacyWithFujiRenderer: boolean;
+    thumbhash: Buffer;
+    fullsizeDimensions: ImageDimensions;
+    revision: string;
+  }): Promise<boolean> {
+    const result = await this.assetRepository.commitEditedFilesIfCurrent({
+      assetId: asset.id,
+      expectedEditIds,
+      files,
+      reservedFujiPaths,
+      deleteLegacyWithFujiRenderer,
+      thumbhash,
+      ...fullsizeDimensions,
+    });
+
+    const cleanupJobs: JobItem[] = [];
+    if (result.standardPathsToDelete.length > 0) {
+      cleanupJobs.push({
+        name: JobName.FileDelete,
+        data: { files: result.standardPathsToDelete },
+      });
+    }
+    if (result.fujiCleanupPending) {
+      cleanupJobs.push({ name: JobName.FujiFileCleanup, data: {} });
+    }
+    await this.jobRepository.queueAll(cleanupJobs);
+
+    if (!result.committed) {
+      this.logger.debug(`Discarding stale edit render result for asset ${asset.id}`);
+      return false;
+    }
+
+    if (asset.type === AssetType.Image && (asset.files.length > 0 || asset.edits.length > 0)) {
+      await this.updateEditDerivedMetadata(asset, revision);
+    }
+    return true;
+  }
+
   private async syncFiles(
     oldFiles: (AssetFile & { isProgressive: boolean; isTransparent: boolean })[],
     newFiles: UpsertFileOptions[],
+    { deleteWithFujiRenderer = false }: { deleteWithFujiRenderer?: boolean } = {},
   ) {
     const toUpsert: UpsertFileOptions[] = [];
     const pathsToDelete: string[] = [];
@@ -821,15 +941,26 @@ export class MediaService extends BaseService {
       }
     }
 
+    if (toDelete.size > 0) {
+      const toDeleteArray = [...toDelete];
+      for (const file of toDeleteArray) {
+        pathsToDelete.push(file.path);
+      }
+    }
+
+    const fujiPathsToDelete = pathsToDelete.filter(
+      (path) => isFujiRenderedPath(path) || (deleteWithFujiRenderer && isLegacyEditedPath(path)),
+    );
+    if (fujiPathsToDelete.length > 0) {
+      throw new Error('Fuji-owned edited files must be swapped through the revision-checked cleanup outbox');
+    }
+
     if (toUpsert.length > 0) {
       await this.assetRepository.upsertFiles(toUpsert);
     }
 
     if (toDelete.size > 0) {
       const toDeleteArray = [...toDelete];
-      for (const file of toDeleteArray) {
-        pathsToDelete.push(file.path);
-      }
       await this.assetRepository.deleteFiles(toDeleteArray);
     }
 
@@ -838,14 +969,157 @@ export class MediaService extends BaseService {
     }
   }
 
-  private async generateEditedThumbnails(asset: ThumbnailAsset, config: SystemConfig) {
+  private async isEditRevisionCurrent(assetId: string, revision: string): Promise<boolean> {
+    const edits = await this.assetEditRepository.getAll(assetId);
+    return getAssetEditRevision(edits) === revision;
+  }
+
+  private async generateFujiEditedThumbnails(
+    asset: ThumbnailAsset,
+    { image }: SystemConfig,
+    revision: string,
+  ) {
+    const fujiEdit = asset.edits.find((edit) => edit.action === AssetEditAction.FujiDevelop);
+    if (!fujiEdit) {
+      throw new Error(`Missing Fuji development edit for asset ${asset.id}`);
+    }
+
+    if (!(await this.isEditRevisionCurrent(asset.id, revision))) {
+      return null;
+    }
+
+    const parameters = FujiDevelopParametersSchema.parse(fujiEdit.parameters);
+    const spatialEdits = getSpatialAssetEdits(asset.edits);
+    const fullSizeFile = this.getFujiImageFile(
+      asset,
+      {
+        fileType: AssetFileType.FullSize,
+        format: ImageFormat.Jpeg,
+        isEdited: true,
+        isProgressive: false,
+        isTransparent: false,
+      },
+      revision,
+    );
+    const previewFile = this.getFujiImageFile(
+      asset,
+      {
+        fileType: AssetFileType.Preview,
+        format: image.preview.format,
+        isEdited: true,
+        isProgressive: !!image.preview.progressive && image.preview.format !== ImageFormat.Webp,
+        isTransparent: false,
+      },
+      revision,
+    );
+    const thumbnailFile = this.getFujiImageFile(
+      asset,
+      {
+        fileType: AssetFileType.Thumbnail,
+        format: image.thumbnail.format,
+        isEdited: true,
+        isProgressive: !!image.thumbnail.progressive && image.thumbnail.format !== ImageFormat.Webp,
+        isTransparent: false,
+      },
+      revision,
+    );
+
+    const settings = {
+      exposure: parameters.exposure,
+      contrast: parameters.contrast,
+      highlights: parameters.highlights,
+      shadows: parameters.shadows,
+      whites: parameters.whites,
+      blacks: parameters.blacks,
+      temperature: parameters.temperature,
+      tint: parameters.tint,
+      vibrance: parameters.vibrance,
+      saturation: parameters.saturation,
+    };
+
+    const reservedFujiPaths = [fullSizeFile.path, previewFile.path, thumbnailFile.path];
+    const cleanupAvailableAt = new Date(Date.now() + getFujiRendererTimeout() + FUJI_RENDER_CLEANUP_GRACE_MS);
+    await this.assetRepository.reserveFujiRenderOutputs(asset.id, reservedFujiPaths, cleanupAvailableAt);
+    // Queue the deadline before starting the expensive render. If this process
+    // crashes after publication, the DB reservation remains enough for a
+    // restarted worker to discover and remove the uncommitted files.
+    await this.jobRepository.queue({
+      name: JobName.FujiFileCleanup,
+      data: { delay: Math.max(0, cleanupAvailableAt.getTime() - Date.now()) },
+    });
+
+    const rendered = await this.mediaRepository.renderFujiRaw({
+      inputPath: asset.originalPath,
+      profileSlug: parameters.profileSlug,
+      renderRevision: revision,
+      settings,
+      spatialEdits,
+      outputs: {
+        fullSizePath: fullSizeFile.path,
+        previewPath: previewFile.path,
+        thumbnailPath: thumbnailFile.path,
+      },
+      image: {
+        preview: {
+          format: image.preview.format,
+          quality: image.preview.quality,
+          progressive: !!image.preview.progressive,
+          size: image.preview.size,
+        },
+        thumbnail: {
+          format: image.thumbnail.format,
+          quality: image.thumbnail.quality,
+          progressive: !!image.thumbnail.progressive,
+          size: image.thumbnail.size,
+        },
+      },
+    });
+
+    const thumbhash = await this.mediaRepository.generateThumbhash(rendered.outputs.fullSize.path, {
+      colorspace: Colorspace.Srgb,
+      processInvalidImages: false,
+      edits: [],
+    });
+
+    return {
+      files: [previewFile, thumbnailFile, fullSizeFile],
+      thumbhash,
+      fullsizeDimensions: {
+        width: rendered.outputs.fullSize.width,
+        height: rendered.outputs.fullSize.height,
+      },
+      reservedFujiPaths,
+    };
+  }
+
+  private async generateEditedThumbnails(asset: ThumbnailAsset, config: SystemConfig, revision?: string) {
     if (asset.type !== AssetType.Image || (asset.files.length === 0 && asset.edits.length === 0)) {
       return;
     }
 
-    const generated = asset.edits.length > 0 ? await this.generateImageThumbnails(asset, config, true) : undefined;
+    const hasFujiDevelop = asset.edits.some((edit) => edit.action === AssetEditAction.FujiDevelop);
+    let generated;
+    if (hasFujiDevelop) {
+      if (!revision) {
+        throw new Error(`Missing edit revision for Fuji development of asset ${asset.id}`);
+      }
+      generated = await this.generateFujiEditedThumbnails(asset, config, revision);
+      if (!generated) {
+        return { isStale: true as const };
+      }
+    } else {
+      generated = asset.edits.length > 0 ? await this.generateImageThumbnails(asset, config, true) : undefined;
+    }
 
-    const crop = asset.edits.find((e) => e.action === AssetEditAction.Crop);
+    return generated ? { ...generated, isStale: false as const } : undefined;
+  }
+
+  private async updateEditDerivedMetadata(asset: ThumbnailAsset, revision: string) {
+    if (!(await this.isEditRevisionCurrent(asset.id, revision))) {
+      return;
+    }
+
+    const crop = asset.edits.find((edit) => edit.action === AssetEditAction.Crop);
     const cropBox = crop
       ? {
           x1: crop.parameters.x,
@@ -854,18 +1128,26 @@ export class MediaService extends BaseService {
           y2: crop.parameters.y + crop.parameters.height,
         }
       : undefined;
-
     const originalDimensions = getDimensions(asset.exifInfo!);
-    const assetFaces = await this.personRepository.getFaces(asset.id, {});
-    const ocrData = await this.ocrRepository.getByAssetId(asset.id, {});
+    const [assetFaces, ocrData] = await Promise.all([
+      this.personRepository.getFaces(asset.id, {}),
+      this.ocrRepository.getByAssetId(asset.id, {}),
+    ]);
 
+    // These mutations are intentionally after the derivative CAS. Recheck
+    // immediately before each independent metadata write so a stale crop job
+    // cannot hide faces or OCR after a newer edit list has committed.
+    if (!(await this.isEditRevisionCurrent(asset.id, revision))) {
+      return;
+    }
     const faceStatuses = checkFaceVisibility(assetFaces, originalDimensions, cropBox);
     await this.personRepository.updateVisibility(faceStatuses.visible, faceStatuses.hidden);
 
+    if (!(await this.isEditRevisionCurrent(asset.id, revision))) {
+      return;
+    }
     const ocrStatuses = checkOcrVisibility(ocrData, originalDimensions, cropBox);
     await this.ocrRepository.updateOcrVisibilities(asset.id, ocrStatuses.visible, ocrStatuses.hidden);
-
-    return generated;
   }
 
   private warnOnTransparencyLoss(isTransparent: boolean, format: ImageFormat, assetId: string) {
@@ -889,5 +1171,14 @@ export class MediaService extends BaseService {
       isProgressive: options.isProgressive,
       isTransparent: options.isTransparent,
     };
+  }
+
+  private getFujiImageFile(
+    asset: ThumbnailPathEntity,
+    options: ImagePathOptions & { isProgressive: boolean; isTransparent: boolean },
+    revision: string,
+  ) {
+    const file = this.getImageFile(asset, options);
+    return { ...file, path: getFujiRevisionPath(file.path, revision) };
   }
 }
