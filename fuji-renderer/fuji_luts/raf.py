@@ -929,6 +929,33 @@ def _parse_mraw_record(
     }
 
 
+def _mraw_frame_compatibility_fingerprint(
+    metadata: RAFMetadata,
+) -> Tuple[object, ...]:
+    """Return invariant camera/geometry fields shared by bracket frames.
+
+    Compressed RAW payload length is deliberately excluded. Real Fujifilm
+    bracket frames can compress to different byte lengths because their pixel
+    values differ, even when sensor geometry is identical. Each frame's RAW
+    range is still independently bounds-checked against its own block.
+    """
+
+    return (
+        metadata.format_version,
+        metadata.camera_id,
+        metadata.camera_model,
+        metadata.directory_version,
+        metadata.metadata_length,
+        metadata.raw_image_full_size,
+        metadata.raw_image_crop_top_left,
+        metadata.raw_image_size_tag_0x0111,
+        metadata.raw_image_size_tag_0x0112,
+        metadata.raw_image_size_tag_0x0113,
+        metadata.raw_bit_depth,
+        metadata._entry_data(0x0131),
+    )
+
+
 def parse_raf_multi_raw(path: Path) -> Optional[RAFMultiRaw]:
     """Parse and strictly validate an optional Fujifilm M-RAW frame table.
 
@@ -1067,25 +1094,7 @@ def parse_raf_multi_raw(path: Path) -> Optional[RAFMultiRaw]:
             "Fujifilm M-RAW table overlaps the first frame payload"
         )
 
-    def block_fingerprint(metadata: RAFMetadata) -> Tuple[object, ...]:
-        white_balance = metadata._entry_data(0x0131)
-        return (
-            metadata.format_version,
-            metadata.camera_id,
-            metadata.camera_model,
-            metadata.directory_version,
-            metadata.metadata_length,
-            metadata.raw_length,
-            metadata.raw_image_full_size,
-            metadata.raw_image_crop_top_left,
-            metadata.raw_image_size_tag_0x0111,
-            metadata.raw_image_size_tag_0x0112,
-            metadata.raw_image_size_tag_0x0113,
-            metadata.raw_bit_depth,
-            white_balance,
-        )
-
-    expected_fingerprint = block_fingerprint(first_block)
+    expected_fingerprint = _mraw_frame_compatibility_fingerprint(first_block)
     for index, (record, metadata) in enumerate(
         zip(raw_records, block_metadata)
     ):
@@ -1102,7 +1111,7 @@ def parse_raf_multi_raw(path: Path) -> Optional[RAFMultiRaw]:
                 f"Fujifilm M-RAW frame {index} raw payload does not end at "
                 "its block boundary"
             )
-        if block_fingerprint(metadata) != expected_fingerprint:
+        if _mraw_frame_compatibility_fingerprint(metadata) != expected_fingerprint:
             raise RAFFormatError(
                 f"Fujifilm M-RAW frame {index} camera/geometry metadata "
                 "does not match frame zero"
@@ -1218,21 +1227,23 @@ def materialize_raf_multi_raw_frame(
     primary_metadata_end = (
         primary.metadata_offset + primary.metadata_length
     )
+    if primary.metadata_offset < 108:
+        raise RAFFormatError("primary M-RAW metadata overlaps the RAF header")
     if primary_metadata_end > primary.raw_offset:
         raise RAFFormatError("primary M-RAW metadata overlaps its raw payload")
     if selected.metadata_length != primary.metadata_length:
         raise RAFFormatError(
             "selected M-RAW metadata length differs from the primary"
         )
-    if selected.raw_length != primary.raw_length:
-        raise RAFFormatError(
-            "selected M-RAW raw length differs from the primary"
-        )
-    expected_output_size = primary.raw_offset + primary.raw_length
-    if expected_output_size != primary.block_length:
+    if primary.raw_offset + primary.raw_length != primary.block_length:
         raise RAFFormatError(
             "primary M-RAW raw payload does not end at its block boundary"
         )
+    if selected.raw_offset + selected.raw_length != selected.block_length:
+        raise RAFFormatError(
+            "selected M-RAW raw payload does not end at its block boundary"
+        )
+    expected_output_size = primary.raw_offset + selected.raw_length
 
     digest = hashlib.sha256()
 
@@ -1253,7 +1264,14 @@ def materialize_raf_multi_raw_frame(
     try:
         with source_path.open("rb") as source, destination.open("xb") as out:
             destination_created = True
-            copy_region(source, out, 0, primary.metadata_offset)
+            # Bytes 100..107 in every RAF block declare that block's raw
+            # offset and compressed payload length.  Auxiliary blocks omit
+            # the primary embedded JPEG, so retain the primary raw offset but
+            # transplant the selected block's payload length.  Compressed
+            # lengths naturally vary between bracketed exposures.
+            copy_region(source, out, 0, 104)
+            copy_region(source, out, selected.block_offset + 104, 4)
+            copy_region(source, out, 108, primary.metadata_offset - 108)
             copy_region(
                 source,
                 out,
@@ -1290,22 +1308,34 @@ def materialize_raf_multi_raw_frame(
             "materialized M-RAW frame has an unexpected output size"
         )
     materialized_metadata = parse_raf_metadata(destination)
-    if (
-        materialized_metadata.raw_offset != primary.raw_offset
-        or materialized_metadata.raw_length != primary.raw_length
-        or not math.isclose(
+    metadata_matches = (
+        materialized_metadata.raw_offset == primary.raw_offset
+        and materialized_metadata.raw_length == selected.raw_length
+        and math.isclose(
             materialized_metadata.raw_exposure_bias_ev or 0.0,
             selected.raw_exposure_bias_ev or 0.0,
             rel_tol=0.0,
             abs_tol=1e-12,
         )
-    ):
+    )
+    if not metadata_matches:
+        actual_descriptor = (
+            materialized_metadata.raw_offset,
+            materialized_metadata.raw_length,
+            materialized_metadata.raw_exposure_bias_ev,
+        )
+        expected_descriptor = (
+            primary.raw_offset,
+            selected.raw_length,
+            selected.raw_exposure_bias_ev,
+        )
         try:
             destination.unlink()
         except FileNotFoundError:
             pass
         raise RAFFormatError(
-            "materialized M-RAW frame failed metadata verification"
+            "materialized M-RAW frame failed metadata verification: "
+            f"expected {expected_descriptor}, got {actual_descriptor}"
         )
 
     return {
