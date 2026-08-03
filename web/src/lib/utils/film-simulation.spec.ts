@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { FUJI_FILM_SIMULATIONS, FUJI_FILM_SIMULATION_SLUGS, getFilmSimulationGraphic } from './film-simulation';
 
 describe('FUJI_FILM_SIMULATIONS', () => {
-  it('contains the renderer\'s 20 unique profile slugs in canonical order', () => {
+  it("contains the renderer's 20 unique profile slugs in canonical order", () => {
     expect(FUJI_FILM_SIMULATIONS).toHaveLength(20);
     expect(FUJI_FILM_SIMULATIONS.map(({ slug }) => slug)).toEqual(FUJI_FILM_SIMULATION_SLUGS);
     expect(FUJI_FILM_SIMULATION_SLUGS).toEqual([
