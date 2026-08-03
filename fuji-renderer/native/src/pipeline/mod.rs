@@ -476,7 +476,7 @@ where
     })
 }
 
-fn measure_source_statistics<Source, Cancellation>(
+pub(crate) fn measure_source_statistics<Source, Cancellation>(
     source: &mut Source,
     width: u32,
     height: u32,

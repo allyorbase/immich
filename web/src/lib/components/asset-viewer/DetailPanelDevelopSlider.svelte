@@ -7,13 +7,15 @@
     step: number;
     value: number;
     disabled?: boolean;
+    onValueChange?: () => void;
   }
 
-  let { id, label, minimum, maximum, step, value = $bindable(), disabled = false }: Props = $props();
+  let { id, label, minimum, maximum, step, value = $bindable(), disabled = false, onValueChange }: Props = $props();
 
   const setValue = (rawValue: string) => {
     const numericValue = rawValue === '' ? 0 : Number(rawValue);
     value = Number.isFinite(numericValue) ? Math.min(maximum, Math.max(minimum, numericValue)) : 0;
+    onValueChange?.();
   };
 </script>
 
@@ -25,7 +27,7 @@
     min={minimum}
     max={maximum}
     {step}
-    value={value}
+    {value}
     oninput={(event) => setValue(event.currentTarget.value)}
     {disabled}
     class="min-w-0 accent-primary"
@@ -36,7 +38,7 @@
     min={minimum}
     max={maximum}
     {step}
-    value={value}
+    {value}
     onchange={(event) => setValue(event.currentTarget.value)}
     {disabled}
     class="h-7 w-15 rounded-md border border-black/10 bg-gray-100 px-1.5 text-right text-xs tabular-nums outline-hidden focus:border-primary dark:border-white/10 dark:bg-gray-800"

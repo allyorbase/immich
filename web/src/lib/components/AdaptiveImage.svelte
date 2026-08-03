@@ -75,6 +75,7 @@
     onError?: () => void;
     ref?: HTMLDivElement;
     imgRef?: HTMLImageElement;
+    overrideSource?: { url: string; width: number; height: number };
     backdrop?: Snippet;
     overlays?: Snippet;
   };
@@ -90,6 +91,7 @@
     onUrlChange,
     onImageReady,
     onError,
+    overrideSource,
     backdrop,
     overlays,
   }: Props = $props();
@@ -103,6 +105,22 @@
   };
 
   const buildQualityList = () => {
+    if (overrideSource) {
+      return [
+        {
+          quality: 'thumbnail',
+          url: overrideSource.url,
+          onAfterLoad: afterThumbnail,
+          onAfterError: afterThumbnail,
+        },
+        {
+          quality: 'preview',
+          url: overrideSource.url,
+          onAfterError: (loader: AdaptiveImageLoader) => loader.trigger('original'),
+        },
+        { quality: 'original', url: overrideSource.url },
+      ] satisfies QualityList;
+    }
     const assetUrls = getAssetUrls(asset, sharedLink);
     const qualityList: QualityList = [
       {
@@ -121,7 +139,7 @@
     return qualityList;
   };
 
-  const loaderKey = $derived(`${asset.id}:${getAssetCacheKey(asset)}:${sharedLink?.id}`);
+  const loaderKey = $derived(`${asset.id}:${getAssetCacheKey(asset)}:${sharedLink?.id}:${overrideSource?.url ?? ''}`);
 
   const adaptiveImageLoader = $derived.by(() => {
     void loaderKey;
@@ -143,6 +161,9 @@
   });
 
   const imageDimensions = $derived.by(() => {
+    if (overrideSource) {
+      return { width: overrideSource.width, height: overrideSource.height };
+    }
     const { width, height } = asset;
     if (width && width > 0 && height && height > 0) {
       return { width, height };

@@ -1158,6 +1158,7 @@ export class MediaService extends BaseService {
       inputPath: asset.originalPath,
       profileSlug: parameters.profileSlug,
       renderRevision: revision,
+      renderScale: 1,
       settings,
       spatialEdits,
       outputs: {

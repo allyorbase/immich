@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context, Result};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Json, Path as AxumPath, Request, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::RendererConfig;
-use crate::engine::NativeRenderer;
+use crate::engine::{NativeRenderer, RenderedPreview};
 use crate::models::{
     CleanupRequest, CleanupResponse, ErrorResponse, PingResponse, PrepareRequest, PreviewRequest,
     RenderRequest, RequestStatus, PROFILE_SLUGS,
@@ -30,9 +30,12 @@ pub const PROCESS_MODEL: &str = "lightroom-pv2012-independent-v6";
 // Immich validates rendererVersion as the process-model compatibility key.
 // Keep implementation/release identity separate in rendererRelease.
 pub const RENDERER_VERSION: &str = PROCESS_MODEL;
-pub const RENDERER_RELEASE: &str = "native-full-render-v1";
+pub const RENDERER_RELEASE: &str = "native-warm-preview-v3";
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const FUJI_REQUEST_ID_HEADER: &str = "x-fuji-request-id";
+const FUJI_RECIPE_REVISION_HEADER: &str = "x-fuji-recipe-revision";
+const FUJI_IMAGE_WIDTH_HEADER: &str = "x-fuji-image-width";
+const FUJI_IMAGE_HEIGHT_HEADER: &str = "x-fuji-image-height";
 const CORE_NOT_CONNECTED: &str = "native render core is not connected";
 
 #[derive(Debug, Clone, Copy)]
@@ -45,17 +48,24 @@ struct InFlight {
     cancellation: CancellationToken,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RequestKey {
+    Commit(OutputKey),
+    Prepare(Uuid),
+    Preview(Uuid),
+}
+
 #[derive(Debug, Default)]
 struct CoordinatorInner {
-    entries: HashMap<OutputKey, InFlight>,
-    order: VecDeque<(OutputKey, Uuid)>,
+    entries: HashMap<RequestKey, InFlight>,
+    order: VecDeque<(RequestKey, Uuid)>,
 }
 
 #[derive(Debug)]
 pub struct RenderTicket {
     pub request_id: Uuid,
     pub revision: String,
-    key: OutputKey,
+    key: RequestKey,
     cancellation: CancellationToken,
 }
 
@@ -85,6 +95,28 @@ impl RequestCoordinator {
     }
 
     pub fn claim(&self, key: OutputKey, revision: String, request_id: Uuid) -> RenderTicket {
+        self.claim_key(RequestKey::Commit(key), revision, request_id)
+    }
+
+    pub fn claim_preview(
+        &self,
+        source_id: Uuid,
+        revision: String,
+        request_id: Uuid,
+    ) -> RenderTicket {
+        self.claim_key(RequestKey::Preview(source_id), revision, request_id)
+    }
+
+    pub fn claim_prepare(
+        &self,
+        source_id: Uuid,
+        revision: String,
+        request_id: Uuid,
+    ) -> RenderTicket {
+        self.claim_key(RequestKey::Prepare(source_id), revision, request_id)
+    }
+
+    fn claim_key(&self, key: RequestKey, revision: String, request_id: Uuid) -> RenderTicket {
         let cancellation = CancellationToken::new();
         let mut inner = self.lock();
         if let Some(previous) = inner.entries.remove(&key) {
@@ -151,12 +183,58 @@ struct RenderScheduler {
     admitted: Arc<Semaphore>,
     preview_workers: Arc<Semaphore>,
     export_workers: Arc<Semaphore>,
+    core_worker: Arc<Semaphore>,
 }
 
 #[derive(Debug)]
 struct WorkPermit {
     _admitted: OwnedSemaphorePermit,
     _worker: OwnedSemaphorePermit,
+    _core: OwnedSemaphorePermit,
+}
+
+fn spawn_exclusive_core<Work, Output>(
+    permit: WorkPermit,
+    work: Work,
+) -> tokio::task::JoinHandle<Output>
+where
+    Work: FnOnce() -> Output + Send + 'static,
+    Output: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        // A dropped JoinHandle detaches blocking work. Owning the permit in
+        // this closure, rather than in the Axum handler, prevents another
+        // OpenCV-backed core call from overlapping after client disconnect.
+        let _permit = permit;
+        work()
+    })
+}
+
+#[derive(Debug)]
+struct CancelOnDrop {
+    cancellation: CancellationToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancellation.cancel();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +250,10 @@ impl RenderScheduler {
             admitted: Arc::new(Semaphore::new(config.queue_capacity())),
             preview_workers: Arc::new(Semaphore::new(config.preview_workers())),
             export_workers: Arc::new(Semaphore::new(config.export_workers())),
+            // The hash-pinned OpenCV bridges temporarily alter process-global
+            // thread/OpenCL state. Never overlap two renderer-core calls,
+            // including one preview and one full export.
+            core_worker: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -211,9 +293,19 @@ impl RenderScheduler {
         if cancellation.is_cancelled() {
             return Err(ScheduleError::Cancelled);
         }
+        let core = tokio::select! {
+            () = cancellation.cancelled() => return Err(ScheduleError::Cancelled),
+            permit = Arc::clone(&self.core_worker).acquire_owned() => {
+                permit.map_err(|_| ScheduleError::Closed)?
+            },
+        };
+        if cancellation.is_cancelled() {
+            return Err(ScheduleError::Cancelled);
+        }
         Ok(WorkPermit {
             _admitted: admitted,
             _worker: worker,
+            _core: core,
         })
     }
 }
@@ -300,18 +392,97 @@ async fn prepare(
         return error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string());
     }
     let input_roots = state.config.input_roots.clone();
-    let input_path = request.input_path;
-    match tokio::task::spawn_blocking(move || canonical_input(&input_path, &input_roots)).await {
-        Ok(Ok(_)) => error_response(StatusCode::NOT_IMPLEMENTED, CORE_NOT_CONNECTED),
-        Ok(Err(error)) => error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
-        Err(error) => {
-            tracing::error!(%error, "prepare path validation task failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Fuji RAW prepare validation failed",
-            )
+    let input_path = request.input_path.clone();
+    let input =
+        match tokio::task::spawn_blocking(move || canonical_input(&input_path, &input_roots)).await
+        {
+            Ok(Ok(input)) => input,
+            Ok(Err(error)) => {
+                return error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+            }
+            Err(error) => {
+                tracing::error!(%error, "prepare path validation task failed");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Fuji RAW prepare validation failed",
+                );
+            }
+        };
+    let Some(core) = state.core.clone() else {
+        return error_response(StatusCode::NOT_IMPLEMENTED, CORE_NOT_CONNECTED);
+    };
+    let internal_request_id = Uuid::new_v4();
+    let ticket = Arc::new(state.coordinator.claim_prepare(
+        request.source_id,
+        format!(
+            "prepare:{}:{}",
+            request.source_checksum, request.max_long_edge
+        ),
+        internal_request_id,
+    ));
+    let mut disconnect_guard = CancelOnDrop::new(ticket.cancellation());
+    let scheduling = state
+        .scheduler
+        .acquire_preview(&ticket.cancellation())
+        .await;
+    let response = match scheduling {
+        Ok(permit) if state.coordinator.is_current(&ticket) && !ticket.is_cancelled() => {
+            let prepare_ticket = Arc::clone(&ticket);
+            match spawn_exclusive_core(permit, move || {
+                let cancellation = prepare_ticket.cancellation();
+                core.prepare_preview(&request, &input, || cancellation.is_cancelled())
+            })
+            .await
+            {
+                Ok(Ok(prepared))
+                    if !ticket.is_cancelled() && state.coordinator.is_current(&ticket) =>
+                {
+                    Json(prepared).into_response()
+                }
+                Ok(Ok(_)) => error_response(
+                    StatusCode::CONFLICT,
+                    "preview preparation was superseded by a newer request",
+                ),
+                Ok(Err(error))
+                    if ticket.is_cancelled() || !state.coordinator.is_current(&ticket) =>
+                {
+                    tracing::info!(%error, "native preview preparation was superseded");
+                    error_response(
+                        StatusCode::CONFLICT,
+                        "preview preparation was superseded by a newer request",
+                    )
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "native Fuji RAW preparation failed");
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Fuji RAW preparation failed",
+                    )
+                }
+                Err(error) => {
+                    tracing::error!(%error, "native preparation task failed");
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Fuji RAW preparation failed",
+                    )
+                }
+            }
         }
-    }
+        Ok(_) | Err(ScheduleError::Cancelled) => error_response(
+            StatusCode::CONFLICT,
+            "preview preparation was superseded by a newer request",
+        ),
+        Err(ScheduleError::Saturated) => {
+            error_response(StatusCode::TOO_MANY_REQUESTS, "render queue is full")
+        }
+        Err(ScheduleError::Closed) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "render scheduler is shutting down",
+        ),
+    };
+    disconnect_guard.disarm();
+    state.coordinator.finish(&ticket);
+    response
 }
 
 async fn preview(
@@ -328,22 +499,104 @@ async fn preview(
             request.request_id,
         );
     }
-    let input_roots = state.config.input_roots.clone();
-    let input_path = request.input_path;
     let request_id = request.request_id;
-    let response =
+    let source_id = request.source_id;
+    let recipe_revision = request.recipe_revision.clone();
+    let input_roots = state.config.input_roots.clone();
+    let input_path = request.input_path.clone();
+    let input =
         match tokio::task::spawn_blocking(move || canonical_input(&input_path, &input_roots)).await
         {
-            Ok(Ok(_)) => error_response(StatusCode::NOT_IMPLEMENTED, CORE_NOT_CONNECTED),
-            Ok(Err(error)) => error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
-            Err(error) => {
-                tracing::error!(%error, "preview path validation task failed");
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Fuji RAW preview validation failed",
+            Ok(Ok(input)) => input,
+            Ok(Err(error)) => {
+                return with_fuji_request_id(
+                    error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+                    request_id,
                 )
             }
+            Err(error) => {
+                tracing::error!(%error, "preview path validation task failed");
+                return with_fuji_request_id(
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Fuji RAW preview validation failed",
+                    ),
+                    request_id,
+                );
+            }
         };
+    let Some(core) = state.core.clone() else {
+        return with_fuji_request_id(
+            error_response(StatusCode::NOT_IMPLEMENTED, CORE_NOT_CONNECTED),
+            request_id,
+        );
+    };
+
+    let ticket = Arc::new(state.coordinator.claim_preview(
+        source_id,
+        recipe_revision.clone(),
+        request_id,
+    ));
+    // Axum drops this handler future when the proxy/browser disconnects. Tie
+    // that lifecycle to the cooperative token observed by queued work and by
+    // every render stage, including the otherwise-uninterruptible
+    // `spawn_blocking` closure once it reaches its next cancellation gate.
+    let mut disconnect_guard = CancelOnDrop::new(ticket.cancellation());
+    let scheduling = state
+        .scheduler
+        .acquire_preview(&ticket.cancellation())
+        .await;
+    let response = match scheduling {
+        Ok(permit) if state.coordinator.is_current(&ticket) && !ticket.is_cancelled() => {
+            let render_ticket = Arc::clone(&ticket);
+            match spawn_exclusive_core(permit, move || {
+                let cancellation = render_ticket.cancellation();
+                core.render_preview(&request, &input, || cancellation.is_cancelled())
+            })
+            .await
+            {
+                Ok(Ok(rendered))
+                    if !ticket.is_cancelled() && state.coordinator.is_current(&ticket) =>
+                {
+                    preview_response(rendered, &recipe_revision)
+                }
+                Ok(Ok(_)) => error_response(
+                    StatusCode::CONFLICT,
+                    "preview was superseded by a newer request",
+                ),
+                Ok(Err(error))
+                    if ticket.is_cancelled() || !state.coordinator.is_current(&ticket) =>
+                {
+                    tracing::info!(%error, "native preview was superseded");
+                    error_response(
+                        StatusCode::CONFLICT,
+                        "preview was superseded by a newer request",
+                    )
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "native Fuji RAW preview failed");
+                    error_response(StatusCode::INTERNAL_SERVER_ERROR, "Fuji RAW preview failed")
+                }
+                Err(error) => {
+                    tracing::error!(%error, "native preview task failed");
+                    error_response(StatusCode::INTERNAL_SERVER_ERROR, "Fuji RAW preview failed")
+                }
+            }
+        }
+        Ok(_) | Err(ScheduleError::Cancelled) => error_response(
+            StatusCode::CONFLICT,
+            "preview was superseded by a newer request",
+        ),
+        Err(ScheduleError::Saturated) => {
+            error_response(StatusCode::TOO_MANY_REQUESTS, "render queue is full")
+        }
+        Err(ScheduleError::Closed) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "render scheduler is shutting down",
+        ),
+    };
+    disconnect_guard.disarm();
+    state.coordinator.finish(&ticket);
     with_fuji_request_id(response, request_id)
 }
 
@@ -410,14 +663,14 @@ async fn render_claimed(
     ));
     let scheduling = state.scheduler.acquire_export(&ticket.cancellation()).await;
     let response = match scheduling {
-        Ok(_permit) if state.coordinator.is_current(&ticket) && !ticket.is_cancelled() => {
+        Ok(permit) if state.coordinator.is_current(&ticket) && !ticket.is_cancelled() => {
             let Some(core) = state.core.clone() else {
                 state.coordinator.finish(&ticket);
                 return error_response(StatusCode::NOT_IMPLEMENTED, CORE_NOT_CONNECTED);
             };
             let coordinator = Arc::clone(&state.coordinator);
             let render_ticket = Arc::clone(&ticket);
-            match tokio::task::spawn_blocking(move || {
+            match spawn_exclusive_core(permit, move || {
                 let cancellation = render_ticket.cancellation();
                 let staged =
                     core.stage_commit(&request, &input, &outputs, || cancellation.is_cancelled())?;
@@ -558,6 +811,30 @@ fn error_response(status: StatusCode, detail: impl Into<String>) -> Response {
         .into_response()
 }
 
+fn preview_response(rendered: RenderedPreview, recipe_revision: &str) -> Response {
+    let mut response = rendered.jpeg.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, no-transform"),
+    );
+    headers.insert(
+        FUJI_RECIPE_REVISION_HEADER,
+        HeaderValue::from_str(recipe_revision)
+            .expect("validated recipe revision is a header value"),
+    );
+    headers.insert(
+        FUJI_IMAGE_WIDTH_HEADER,
+        HeaderValue::from_str(&rendered.width.to_string()).expect("u32 width is a header value"),
+    );
+    headers.insert(
+        FUJI_IMAGE_HEIGHT_HEADER,
+        HeaderValue::from_str(&rendered.height.to_string()).expect("u32 height is a header value"),
+    );
+    response
+}
+
 fn with_fuji_request_id(mut response: Response, request_id: Uuid) -> Response {
     let value = HeaderValue::from_str(&request_id.to_string()).expect("UUID header value");
     response.headers_mut().insert(FUJI_REQUEST_ID_HEADER, value);
@@ -635,6 +912,7 @@ mod tests {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use axum::body::Body;
@@ -648,10 +926,11 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        router, RenderScheduler, RequestCoordinator, ScheduleError, PROCESS_MODEL,
-        RENDERER_RELEASE, RENDERER_VERSION,
+        preview_response, router, spawn_exclusive_core, CancelOnDrop, RenderScheduler,
+        RequestCoordinator, ScheduleError, PROCESS_MODEL, RENDERER_RELEASE, RENDERER_VERSION,
     };
     use crate::config::{MemoryConfig, NativeLibraryConfig, RendererConfig, WorkerPoolConfig};
+    use crate::engine::RenderedPreview;
     use crate::path_policy::OutputKey;
 
     const ASSET: &str = "01234567-89ab-4cde-8fab-0123456789ab";
@@ -882,6 +1161,49 @@ mod tests {
     }
 
     #[test]
+    fn a_new_preview_cancels_only_the_previous_preview_for_that_source() {
+        let coordinator = RequestCoordinator::new(16);
+        let source = Uuid::new_v4();
+        let other_source = Uuid::new_v4();
+        let first = coordinator.claim_preview(source, "a".repeat(64), Uuid::new_v4());
+        let other = coordinator.claim_preview(other_source, "b".repeat(64), Uuid::new_v4());
+        let second = coordinator.claim_preview(source, "c".repeat(64), Uuid::new_v4());
+        assert!(first.is_cancelled());
+        assert!(!coordinator.is_current(&first));
+        assert!(coordinator.is_current(&other));
+        assert!(coordinator.is_current(&second));
+    }
+
+    #[test]
+    fn matching_prepare_and_preview_generations_do_not_cancel_each_other() {
+        let coordinator = RequestCoordinator::new(16);
+        let source = Uuid::new_v4();
+        let prepare =
+            coordinator.claim_prepare(source, "prepare:checksum:1449".to_owned(), Uuid::new_v4());
+        let preview = coordinator.claim_preview(source, "a".repeat(64), Uuid::new_v4());
+        assert!(!prepare.is_cancelled());
+        assert!(!preview.is_cancelled());
+        assert!(coordinator.is_current(&prepare));
+        assert!(coordinator.is_current(&preview));
+    }
+
+    #[test]
+    fn a_new_prepare_cancels_only_the_previous_prepare_for_that_source() {
+        let coordinator = RequestCoordinator::new(16);
+        let source = Uuid::new_v4();
+        let first =
+            coordinator.claim_prepare(source, "prepare:old:1449".to_owned(), Uuid::new_v4());
+        let preview = coordinator.claim_preview(source, "a".repeat(64), Uuid::new_v4());
+        let second =
+            coordinator.claim_prepare(source, "prepare:new:1449".to_owned(), Uuid::new_v4());
+        assert!(first.is_cancelled());
+        assert!(!coordinator.is_current(&first));
+        assert!(!preview.is_cancelled());
+        assert!(coordinator.is_current(&preview));
+        assert!(coordinator.is_current(&second));
+    }
+
+    #[test]
     fn completed_requests_do_not_accumulate_coordinator_memory() {
         let coordinator = RequestCoordinator::new(4);
         let key = OutputKey([
@@ -927,5 +1249,101 @@ mod tests {
             waiting.await.expect("waiting task"),
             Err(ScheduleError::Cancelled)
         ));
+    }
+
+    #[tokio::test]
+    async fn preview_and_export_never_hold_the_renderer_core_together() {
+        let workers = WorkerPoolConfig::new(2, 1, 4).expect("workers");
+        let scheduler = Arc::new(RenderScheduler::new(&workers));
+        let export_token = CancellationToken::new();
+        let export = scheduler
+            .acquire_export(&export_token)
+            .await
+            .expect("export permit");
+
+        let preview_token = CancellationToken::new();
+        let waiting_scheduler = Arc::clone(&scheduler);
+        let waiting_token = preview_token.clone();
+        let waiting =
+            tokio::spawn(async move { waiting_scheduler.acquire_preview(&waiting_token).await });
+        while scheduler.admitted.available_permits() == workers.queue_capacity() - 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiting.is_finished());
+        drop(export);
+        assert!(waiting.await.expect("preview task").is_ok());
+    }
+
+    #[tokio::test]
+    async fn detached_blocking_work_retains_the_exclusive_core_permit() {
+        let workers = WorkerPoolConfig::new(1, 1, 2).expect("workers");
+        let scheduler = Arc::new(RenderScheduler::new(&workers));
+        let token = CancellationToken::new();
+        let permit = scheduler
+            .acquire_preview(&token)
+            .await
+            .expect("preview permit");
+        let started = Arc::new(AtomicBool::new(false));
+        let blocking_started = Arc::clone(&started);
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let handle = spawn_exclusive_core(permit, move || {
+            blocking_started.store(true, Ordering::Release);
+            wait_for_release.recv().expect("release blocking work");
+        });
+        while !started.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        drop(handle);
+        assert_eq!(scheduler.core_worker.available_permits(), 0);
+        release.send(()).expect("release detached work");
+        while scheduler.core_worker.available_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(scheduler.core_worker.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn preview_binary_response_is_private_and_revision_addressed() {
+        let revision = "b".repeat(64);
+        let response = preview_response(
+            RenderedPreview {
+                jpeg: vec![0xff, 0xd8, 0xff, 0xd9],
+                width: 1440,
+                height: 960,
+            },
+            &revision,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert_eq!(
+            response.headers()["cache-control"],
+            "private, no-store, no-transform"
+        );
+        assert_eq!(response.headers()["x-fuji-recipe-revision"], revision);
+        assert_eq!(response.headers()["x-fuji-image-width"], "1440");
+        assert_eq!(response.headers()["x-fuji-image-height"], "960");
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("preview body")
+            .to_bytes();
+        assert_eq!(body.as_ref(), [0xff, 0xd8, 0xff, 0xd9]);
+    }
+
+    #[test]
+    fn dropped_preview_handler_guard_cancels_unless_normally_disarmed() {
+        let disconnected = CancellationToken::new();
+        {
+            let _guard = CancelOnDrop::new(disconnected.clone());
+        }
+        assert!(disconnected.is_cancelled());
+
+        let completed = CancellationToken::new();
+        {
+            let mut guard = CancelOnDrop::new(completed.clone());
+            guard.disarm();
+        }
+        assert!(!completed.is_cancelled());
     }
 }

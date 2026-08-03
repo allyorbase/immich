@@ -17,10 +17,11 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use uuid::Uuid;
 
+use crate::cache::{CacheColorSpace, CacheIdentity, CacheKey};
 use crate::codec::{JpegOptions, TurboJpeg, WebP, WebPOptions};
 use crate::color::CreativeProfile;
 use crate::config::RendererConfig;
-use crate::develop::DevelopSettings;
+use crate::develop::{DevelopSettings, Pv2012ImageStatistics};
 use crate::hdr::{
     analyze_and_register_triplet, materialize_rgb_source, FloatFrameReader, FusionMode, HdrError,
     MrawFusionRowSource, OpenCvBridge, RegistrationScratchPaths, TripletRegistration,
@@ -31,13 +32,18 @@ use crate::image::{
 };
 use crate::lens::{read_fuji_lens_models, DecodedOrientation, LensCorrectionPlan};
 use crate::models::{
-    DerivativeSettings, DevelopSettingsRequest, ImageFormat, OutputResult, RenderRequest,
-    RenderResponse, RenderSummary,
+    CropParameters, DerivativeSettings, DevelopSettingsRequest, ImageFormat, OutputResult,
+    PrepareRequest, PrepareResponse, PrepareState, PreviewRequest, RenderRequest, RenderResponse,
+    RenderSummary, SpatialEdit,
 };
 use crate::noise::iso::camera_iso_speed;
 use crate::noise::{default_chroma_denoise_strength, ColorNoiseOptions, OpenCvColorNoiseReducer};
 use crate::path_policy::CanonicalRenderOutputs;
-use crate::pipeline::{render_tiles, CacheRowSource, TileRenderOptions};
+use crate::pipeline::{measure_source_statistics, render_tiles, CacheRowSource, TileRenderOptions};
+use crate::preview_cache::{
+    WarmPreviewCache, WarmPreviewEntry, WarmPreviewMetadata, WARM_PREVIEW_ALGORITHM_VERSION,
+    WARM_PREVIEW_LENS_POLICY_VERSION,
+};
 use crate::profiles::ProfileBundle;
 use crate::raf::{parse_raf_metadata, parse_raf_multi_raw, MultiRawContainer};
 use crate::raw::{
@@ -45,7 +51,8 @@ use crate::raw::{
 };
 use crate::source::{DevelopedLinearSource, PreparedRawSource};
 use crate::white_balance::{
-    relative_forward_matrix_correction, resolve_camera_white_balance, WhiteBalanceMatrix,
+    apply_forward_matrix_correction_in_place, relative_forward_matrix_correction,
+    resolve_camera_white_balance, WhiteBalanceMatrix,
 };
 
 const FULL_SIZE_QUALITY: u8 = 95;
@@ -61,6 +68,120 @@ pub struct StagedCommit {
     multi_raw_fusion_enabled: bool,
     full_resolution_demosaic: bool,
     published: bool,
+}
+
+#[derive(Debug)]
+pub struct RenderedPreview {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Preview-only approximation of LibRaw's pre-demosaic WB change.
+///
+/// The cached as-shot source remains exact when all gains are one. For an
+/// interactive Temperature/Tint change, channel ratios and the RGB16 ceiling
+/// are applied tile-wise. The explicit final render still asks LibRaw to apply
+/// the requested gains before X-Trans interpolation.
+struct PreviewWhiteBalanceSource<Source> {
+    source: Source,
+    gain_ratios: [f32; 3],
+    maximum: f32,
+    correction: Option<WhiteBalanceMatrix>,
+    gains_identity: bool,
+    identity: bool,
+}
+
+struct CachedStatisticsSource<Source> {
+    source: Source,
+    statistics: Pv2012ImageStatistics,
+}
+
+impl<Source> CachedStatisticsSource<Source> {
+    const fn new(source: Source, statistics: Pv2012ImageStatistics) -> Self {
+        Self { source, statistics }
+    }
+}
+
+impl<Source: CacheRowSource> CacheRowSource for CachedStatisticsSource<Source> {
+    fn dimensions(&self) -> [u32; 2] {
+        self.source.dimensions()
+    }
+
+    fn read_rows(
+        &mut self,
+        first_row: u32,
+        row_count: u32,
+        destination: &mut Vec<f32>,
+    ) -> std::result::Result<(), crate::pipeline::PipelineIoError> {
+        self.source.read_rows(first_row, row_count, destination)
+    }
+
+    fn cached_statistics(&self) -> Option<Pv2012ImageStatistics> {
+        Some(self.statistics)
+    }
+}
+
+impl<Source> PreviewWhiteBalanceSource<Source> {
+    fn new(
+        source: Source,
+        gain_ratios: [f32; 3],
+        maximum: f32,
+        correction: Option<WhiteBalanceMatrix>,
+    ) -> Result<Self> {
+        if gain_ratios
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
+            || !maximum.is_finite()
+            || maximum <= 0.0
+        {
+            bail!("interactive white-balance transform is invalid");
+        }
+        let gains_identity = gain_ratios == [1.0; 3];
+        Ok(Self {
+            source,
+            gain_ratios,
+            maximum,
+            correction,
+            gains_identity,
+            identity: gains_identity && correction.is_none(),
+        })
+    }
+}
+
+impl<Source: CacheRowSource> CacheRowSource for PreviewWhiteBalanceSource<Source> {
+    fn dimensions(&self) -> [u32; 2] {
+        self.source.dimensions()
+    }
+
+    fn read_rows(
+        &mut self,
+        first_row: u32,
+        row_count: u32,
+        destination: &mut Vec<f32>,
+    ) -> std::result::Result<(), crate::pipeline::PipelineIoError> {
+        self.source.read_rows(first_row, row_count, destination)?;
+        if !self.identity {
+            if !self.gains_identity {
+                for pixel in destination.chunks_exact_mut(3) {
+                    for (sample, gain) in pixel.iter_mut().zip(self.gain_ratios) {
+                        *sample = (*sample * gain).clamp(0.0, self.maximum);
+                    }
+                }
+            }
+            if let Some(correction) = self.correction {
+                apply_forward_matrix_correction_in_place(destination, correction)
+                    .map_err(|error| crate::pipeline::PipelineIoError::new(error.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cached_statistics(&self) -> Option<Pv2012ImageStatistics> {
+        self.identity
+            .then(|| self.source.cached_statistics())
+            .flatten()
+    }
 }
 
 impl StagedCommit {
@@ -122,6 +243,25 @@ impl StagedCommit {
             },
         })
     }
+
+    #[cfg(test)]
+    fn read_staged_preview(&self) -> Result<RenderedPreview> {
+        let preview = self
+            .outputs
+            .get("preview")
+            .context("staged render is missing preview")?;
+        let jpeg = fs::read(&preview.staged).with_context(|| {
+            format!(
+                "cannot read transient preview JPEG {}",
+                preview.staged.display()
+            )
+        })?;
+        Ok(RenderedPreview {
+            jpeg,
+            width: preview.width,
+            height: preview.height,
+        })
+    }
 }
 
 impl Drop for StagedCommit {
@@ -150,6 +290,7 @@ pub struct NativeRenderer {
     noise: Option<OpenCvColorNoiseReducer>,
     hdr: Option<OpenCvBridge>,
     cache_root: PathBuf,
+    warm_preview_cache: WarmPreviewCache,
     tile_options: TileRenderOptions,
 }
 
@@ -162,6 +303,7 @@ impl std::fmt::Debug for NativeRenderer {
             .field("noise", &self.noise)
             .field("hdr", &self.hdr)
             .field("cache_root", &self.cache_root)
+            .field("warm_preview_cache", &self.warm_preview_cache)
             .field("tile_options", &self.tile_options)
             .finish_non_exhaustive()
     }
@@ -180,6 +322,9 @@ impl NativeRenderer {
         let hdr = load_hdr_bridge_from_env()?;
         let tile_options = TileRenderOptions::new(config.workers.preview_workers(), 96)
             .context("cannot configure native tile workers")?;
+        let warm_preview_cache =
+            WarmPreviewCache::open(&config.cache_root, config.memory.cache_bytes())
+                .context("cannot initialize persistent interactive-preview cache")?;
         Ok(Self {
             decoder: Arc::new(decoder),
             profiles: Arc::new(profiles),
@@ -188,7 +333,552 @@ impl NativeRenderer {
             noise,
             hdr,
             cache_root: config.cache_root.clone(),
+            warm_preview_cache,
             tile_options,
+        })
+    }
+
+    /// Prepare or validate the profile-independent interactive source cache.
+    pub fn prepare_preview(
+        &self,
+        request: &PrepareRequest,
+        input: &Path,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<PrepareResponse> {
+        let started = Instant::now();
+        let inspection = self
+            .decoder
+            .inspect(input)
+            .context("cannot inspect RAF for interactive preparation")?;
+        let full_dimensions =
+            oriented_dimensions(inspection.geometry.target_size, inspection.orientation);
+        let maximum = request
+            .max_long_edge
+            .min(full_dimensions[0].max(full_dimensions[1]));
+        let scale = maximum as f32 / full_dimensions[0].max(full_dimensions[1]) as f32;
+        let dimensions = scaled_dimensions(full_dimensions, scale)
+            .context("cannot resolve prepared-preview dimensions")?;
+        let (entry, cache_hit) = self.load_or_build_warm_preview(
+            input,
+            &request.source_checksum,
+            request.max_long_edge,
+            dimensions,
+            &inspection,
+            &cancelled,
+        )?;
+        Ok(PrepareResponse {
+            cache_key: entry.metadata.cache_key.clone(),
+            state: PrepareState::Ready,
+            camera_model: entry.metadata.camera_model.clone(),
+            width: entry.metadata.width,
+            height: entry.metadata.height,
+            cache_hit,
+            elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        })
+    }
+
+    /// Render a bounded interactive JPEG without publishing an Immich asset.
+    ///
+    /// The first request creates an atomic, profile-independent linear cache.
+    /// Later film-simulation and Basic-control previews reuse that cache and
+    /// never decode, demosaic, register M-RAW frames, or touch an asset path.
+    pub fn render_preview(
+        &self,
+        request: &PreviewRequest,
+        input: &Path,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<RenderedPreview> {
+        if cancelled() {
+            bail!("preview was cancelled before inspection");
+        }
+        let inspection = self
+            .decoder
+            .inspect(input)
+            .context("cannot inspect preview RAF geometry")?;
+        let full_dimensions =
+            oriented_dimensions(inspection.geometry.target_size, inspection.orientation);
+        let preview_dimensions = scaled_dimensions(full_dimensions, request.render_scale())
+            .context("cannot resolve preview renderScale dimensions")?;
+        let spatial_edits = scale_preview_spatial_edits(
+            &request.spatial_edits,
+            full_dimensions,
+            preview_dimensions,
+        )?;
+
+        let maximum = preview_dimensions[0].max(preview_dimensions[1]);
+        let (entry, cache_hit) = self.load_or_build_warm_preview(
+            input,
+            &request.source_checksum,
+            maximum,
+            preview_dimensions,
+            &inspection,
+            &cancelled,
+        )?;
+        if cancelled() {
+            bail!("preview was cancelled after cache preparation");
+        }
+        let profile = self
+            .profiles
+            .profile(&request.profile_slug)
+            .context("cannot select interactive creative profile")?;
+        let (white_balance, correction) = self.resolve_white_balance(
+            &entry.metadata.camera_model,
+            entry.metadata.camera_white_balance,
+            &request.settings,
+        )?;
+        let requested_multipliers = match white_balance {
+            WhiteBalance::Camera => entry.metadata.camera_white_balance,
+            WhiteBalance::User(values) => values,
+        };
+        let gain_ratios = preview_white_balance_gain_ratios(
+            entry.metadata.camera_white_balance,
+            requested_multipliers,
+        )?;
+        let refine_chromatic = entry.metadata.multi_raw_fusion_enabled
+            && !is_monochrome_profile(&request.profile_slug);
+        let refinement_weight = if refine_chromatic {
+            1.0 - smoothstep(
+                entry.metadata.mraw_refinement_span_ev.unwrap_or(0.25),
+                0.05,
+                0.25,
+            )
+        } else {
+            0.0
+        };
+        let maximum = entry.metadata.linear_code_scale * 65_535.0;
+        let custom_white_balance =
+            request.settings.temperature.is_some() || request.settings.tint.is_some();
+        let frame = if entry.developed.is_some() && !custom_white_balance {
+            let developed = entry
+                .developed
+                .context("developed-preview cache disappeared")?;
+            let statistics = entry
+                .metadata
+                .developed_statistics
+                .context("developed-preview cache is missing image statistics")?;
+            let developed = CachedStatisticsSource::new(developed, statistics);
+            let source =
+                PreviewWhiteBalanceSource::new(developed, gain_ratios, maximum, correction)?;
+            self.render_profile_source(source, &profile.creative, &request.settings, &cancelled)?
+        } else {
+            let source = PreviewWhiteBalanceSource::new(entry.frame, gain_ratios, maximum, None)?;
+            self.develop_and_render_source(
+                source,
+                entry.metadata.raw_exposure_correction_ev,
+                correction,
+                HighlightOptions {
+                    mraw_highlight_treatment: entry.metadata.mraw_highlight_treatment,
+                    fused_chromatic_refinement: refine_chromatic,
+                    fused_chromatic_refinement_weight: refinement_weight,
+                    mraw_severe_headroom_fraction: entry.metadata.mraw_severe_headroom_fraction,
+                    ..HighlightOptions::default()
+                },
+                entry.metadata.iso_speed,
+                &profile.creative,
+                &request.settings,
+                &cancelled,
+            )?
+        };
+        let frame = apply_request_spatial_edits(frame, &spatial_edits)
+            .context("cannot apply interactive spatial edits")?;
+        if cancelled() {
+            bail!("preview was cancelled before encoding");
+        }
+        let rendered = self.encode_interactive_preview(&frame, request)?;
+        tracing::info!(
+            cache_hit,
+            width = rendered.width,
+            height = rendered.height,
+            profile = request.profile_slug,
+            "native interactive preview complete"
+        );
+        Ok(rendered)
+    }
+
+    fn load_or_build_warm_preview<Cancellation>(
+        &self,
+        input: &Path,
+        source_checksum: &str,
+        max_long_edge: u32,
+        dimensions: [u32; 2],
+        inspection: &crate::raw::RawInspection,
+        cancelled: &Cancellation,
+    ) -> Result<(WarmPreviewEntry, bool)>
+    where
+        Cancellation: Fn() -> bool + Sync,
+    {
+        if cancelled() {
+            bail!("preview was cancelled before cache lookup");
+        }
+        let decoder_fingerprint = format!(
+            "rawpy-{};libraw-{};sha256-{}",
+            inspection.rawpy_version,
+            inspection.libraw_version_text,
+            inspection.libraw_library_sha256
+        );
+        let camera_model = inspection.identified_camera.normalized_model.as_str();
+        let key = CacheIdentity {
+            source_checksum,
+            camera_model,
+            raw_width: inspection.geometry.full_mosaic_size[0],
+            raw_height: inspection.geometry.full_mosaic_size[1],
+            active_left: inspection.geometry.target_origin[0],
+            active_top: inspection.geometry.target_origin[1],
+            active_width: inspection.geometry.target_size[0],
+            active_height: inspection.geometry.target_size[1],
+            max_long_edge,
+            decoder_fingerprint: &decoder_fingerprint,
+            algorithm_version: WARM_PREVIEW_ALGORITHM_VERSION,
+            lens_policy_version: WARM_PREVIEW_LENS_POLICY_VERSION,
+            preserve_highlight_headroom: true,
+            color_space: CacheColorSpace::LinearProphotoD50,
+        }
+        .key()
+        .context("cannot construct interactive-preview cache identity")?;
+        let (entry, cache_hit) =
+            self.warm_preview_cache
+                .load_or_build(key, |destination, developed_destination| {
+                    self.build_warm_preview(
+                        input,
+                        source_checksum,
+                        max_long_edge,
+                        dimensions,
+                        key,
+                        &decoder_fingerprint,
+                        destination,
+                        developed_destination,
+                        cancelled,
+                    )
+                })?;
+        if entry.metadata.source_checksum != source_checksum
+            || entry.metadata.camera_model != camera_model
+            || [entry.metadata.width, entry.metadata.height] != dimensions
+            || entry.metadata.max_long_edge != max_long_edge
+            || entry.metadata.decoder_fingerprint != decoder_fingerprint
+        {
+            bail!("interactive-preview cache metadata disagrees with request identity");
+        }
+        Ok((entry, cache_hit))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_warm_preview<Cancellation>(
+        &self,
+        input: &Path,
+        source_checksum: &str,
+        max_long_edge: u32,
+        render_dimensions: [u32; 2],
+        key: CacheKey,
+        decoder_fingerprint: &str,
+        destination: &Path,
+        developed_destination: &Path,
+        cancelled: &Cancellation,
+    ) -> Result<WarmPreviewMetadata>
+    where
+        Cancellation: Fn() -> bool + Sync,
+    {
+        if cancelled() {
+            bail!("preview was cancelled before cache decode");
+        }
+        let raf = parse_raf_metadata(input).context("cannot parse cache RAF metadata")?;
+        let multi_raw =
+            parse_raf_multi_raw(input).context("cannot inspect cached RAF M-RAW container")?;
+        let mraw_highlight_treatment = multi_raw
+            .as_ref()
+            .is_some_and(|container| container.frames.len() == 3);
+        let decode_options = DecodeOptions {
+            half_size: true,
+            white_balance: WhiteBalance::Camera,
+            preserve_highlight_headroom: true,
+        };
+        let decoded = self
+            .decoder
+            .decode(input, decode_options)
+            .context("cannot decode as-shot interactive source")?;
+        let severe_headroom_fraction =
+            if mraw_highlight_treatment && decoded.metadata.headroom.enabled {
+                Some(raw_severe_headroom_fraction(&decoded)?)
+            } else {
+                None
+            };
+        let primary_dimensions = [decoded.width, decoded.height];
+        let primary_metadata = decoded.metadata.clone();
+        let camera_white_balance = decoded.metadata.camera_white_balance;
+        let linear_code_scale = decoded.metadata.headroom.uint16_to_linear_scale as f32;
+        let headroom_effective = decoded.metadata.headroom.enabled;
+        let lens_models = read_fuji_lens_models(input)
+            .context("cannot parse cached Fujifilm lens corrections")?;
+        let lens_plan = LensCorrectionPlan::new(
+            &lens_models,
+            decoded.width,
+            decoded.height,
+            lens_orientation(decoded.metadata.orientation),
+        )
+        .context("cannot prepare cached Fujifilm lens corrections")?;
+        let mut primary_source =
+            PreparedRawSource::new(decoded, Some(lens_plan), render_dimensions)
+                .context("cannot construct cached prepared RAW source")?;
+        let raw_exposure_correction_ev = raf
+            .raw_exposure_correction_ev()
+            .context("cannot resolve cached RAF exposure correction")?;
+        let iso_speed = camera_iso_speed(input, raf.jpeg);
+
+        let mut multi_raw_fusion_enabled = false;
+        let mut mraw_refinement_span_ev = None;
+        if let Some(container) = multi_raw
+            .as_ref()
+            .filter(|container| container.frames.len() == 3)
+        {
+            let bridge = self
+                .hdr
+                .as_ref()
+                .context("three-frame M-RAW cache requires the hash-pinned OpenCV HDR bridge")?;
+            let scratch = TransientDirectory::create(&self.cache_root, "warm-mraw")?;
+            let mut primary_cache = materialize_rgb_source(
+                &mut primary_source,
+                &scratch.path().join("source-frame0.f32"),
+                0,
+                container.frames[0].exposure_ev,
+                cancelled,
+            )
+            .context("cannot materialize cached primary M-RAW frame")?
+            .0;
+            drop(primary_source);
+            let paths = RegistrationScratchPaths::in_directory(scratch.path());
+            let exposure_evs = [
+                container.frames[0].exposure_ev,
+                container.frames[1].exposure_ev,
+                container.frames[2].exposure_ev,
+            ];
+            let registration = analyze_and_register_triplet(
+                &mut primary_cache,
+                exposure_evs,
+                &paths,
+                bridge,
+                cancelled,
+                |frame_index| {
+                    if cancelled() {
+                        return Err(HdrError::Cancelled);
+                    }
+                    self.materialize_mraw_auxiliary(
+                        input,
+                        container,
+                        frame_index,
+                        decode_options,
+                        render_dimensions,
+                        primary_dimensions,
+                        &primary_metadata,
+                        scratch.path(),
+                        cancelled,
+                    )
+                    .map_err(|error| {
+                        HdrError::RegistrationFailed(format!(
+                            "cannot prepare cached M-RAW auxiliary {frame_index}: {error:#}"
+                        ))
+                    })
+                },
+            )
+            .context("cannot analyze cached M-RAW triplet")?;
+            let primary_path = primary_cache.path().to_owned();
+            let (dark, bright, mode) = match registration {
+                TripletRegistration::Registered(registered) => {
+                    let registered = *registered;
+                    let scales = registered.analysis.fitted_scales_to_primary;
+                    mraw_refinement_span_ev = registered
+                        .analysis
+                        .observed
+                        .maximum_central_80_percent_span_ev;
+                    multi_raw_fusion_enabled = registered.analysis.fusion_enabled;
+                    if multi_raw_fusion_enabled {
+                        (
+                            registered.registered_dark,
+                            registered.registered_bright,
+                            registered_fusion_mode(true, scales),
+                        )
+                    } else {
+                        (
+                            FloatFrameReader::open(&primary_path)?,
+                            FloatFrameReader::open(&primary_path)?,
+                            registered_fusion_mode(false, scales),
+                        )
+                    }
+                }
+                TripletRegistration::Rejected(_) => (
+                    FloatFrameReader::open(&primary_path)?,
+                    FloatFrameReader::open(&primary_path)?,
+                    FusionMode::PrimaryFallback,
+                ),
+            };
+            let mut fused = MrawFusionRowSource::new(primary_cache, dark, bright, mode, cancelled)
+                .context("cannot construct cached M-RAW fusion source")?;
+            drop(
+                materialize_rgb_source(&mut fused, destination, 0, 0.0, cancelled)
+                    .context("cannot persist cached M-RAW source")?
+                    .0,
+            );
+            drop(scratch);
+        } else {
+            drop(
+                materialize_rgb_source(&mut primary_source, destination, 0, 0.0, cancelled)
+                    .context("cannot persist cached RAW source")?
+                    .0,
+            );
+        }
+        let developed_cache_present = !multi_raw_fusion_enabled;
+        let developed_statistics = if developed_cache_present {
+            let base = FloatFrameReader::open(destination)
+                .context("cannot reopen warm base source for default development")?;
+            self.materialize_default_developed_preview(
+                base,
+                raw_exposure_correction_ev,
+                HighlightOptions {
+                    mraw_highlight_treatment,
+                    fused_chromatic_refinement: false,
+                    fused_chromatic_refinement_weight: 0.0,
+                    mraw_severe_headroom_fraction: severe_headroom_fraction,
+                    ..HighlightOptions::default()
+                },
+                iso_speed,
+                developed_destination,
+                cancelled,
+            )?;
+            let mut developed = FloatFrameReader::open(developed_destination)
+                .context("cannot reopen developed preview for statistics")?;
+            let [width, height] = developed.dimensions();
+            Some(
+                measure_source_statistics(
+                    &mut developed,
+                    width,
+                    height,
+                    self.tile_options.tile_rows(),
+                    cancelled,
+                )
+                .context("cannot measure developed-preview image statistics")?,
+            )
+        } else {
+            None
+        };
+        if cancelled() {
+            bail!("preview was cancelled before cache publication");
+        }
+        let mut metadata = WarmPreviewMetadata::new(key);
+        metadata.source_checksum = source_checksum.to_owned();
+        metadata.camera_model = raf.camera_model;
+        metadata.width = render_dimensions[0];
+        metadata.height = render_dimensions[1];
+        metadata.max_long_edge = max_long_edge;
+        metadata.camera_white_balance = camera_white_balance;
+        metadata.linear_code_scale = linear_code_scale;
+        metadata.raw_exposure_correction_ev = raw_exposure_correction_ev;
+        metadata.iso_speed = iso_speed;
+        metadata.highlight_headroom_effective = headroom_effective;
+        metadata.mraw_highlight_treatment = mraw_highlight_treatment;
+        metadata.mraw_severe_headroom_fraction = severe_headroom_fraction;
+        metadata.multi_raw_fusion_enabled = multi_raw_fusion_enabled;
+        metadata.mraw_refinement_span_ev = mraw_refinement_span_ev;
+        metadata.developed_cache_present = developed_cache_present;
+        metadata.developed_statistics = developed_statistics;
+        metadata.decoder_fingerprint = decoder_fingerprint.to_owned();
+        Ok(metadata)
+    }
+
+    fn materialize_default_developed_preview<Cancellation>(
+        &self,
+        base: FloatFrameReader,
+        raw_exposure_correction_ev: f64,
+        highlight_options: HighlightOptions,
+        iso_speed: Option<u32>,
+        destination: &Path,
+        cancelled: &Cancellation,
+    ) -> Result<()>
+    where
+        Cancellation: Fn() -> bool + Sync,
+    {
+        let mut developed = DevelopedLinearSource::from_source(
+            base,
+            raw_exposure_correction_ev,
+            None,
+            highlight_options,
+            self.tile_options.tile_rows(),
+        )
+        .context("cannot construct default developed-preview source")?;
+        if default_chroma_denoise_strength(iso_speed) > 0.0 {
+            let reducer = self.noise.as_ref().context(
+                "default preview color-noise reduction requires the hash-pinned OpenCV bridge",
+            )?;
+            let scratch = TransientDirectory::create(&self.cache_root, "warm-noise")?;
+            let noise_path = scratch.path().join("developed-noise.f32");
+            let mut denoised = reducer
+                .persist_default_from_source(
+                    &mut developed,
+                    &noise_path,
+                    iso_speed,
+                    ColorNoiseOptions::default(),
+                    cancelled,
+                )
+                .context("cannot create default developed-preview noise cache")?;
+            drop(
+                materialize_rgb_source(&mut denoised.cache, destination, 0, 0.0, cancelled)
+                    .context("cannot persist default denoised preview source")?
+                    .0,
+            );
+            drop(scratch);
+        } else {
+            drop(
+                materialize_rgb_source(&mut developed, destination, 0, 0.0, cancelled)
+                    .context("cannot persist default developed preview source")?
+                    .0,
+            );
+        }
+        Ok(())
+    }
+
+    fn encode_interactive_preview(
+        &self,
+        frame: &Rgb8Frame,
+        request: &PreviewRequest,
+    ) -> Result<RenderedPreview> {
+        // Preserve the production derivative contract exactly: the explicit
+        // commit path first writes a quality-95 full-size JPEG, reopens that
+        // JPEG, and derives the quality-selected preview from its decoded
+        // pixels. Skipping this intermediate generation is visibly different
+        // and makes an interactive preview an unreliable final-render oracle.
+        let mut full_size = Vec::new();
+        self.jpeg
+            .compress_rgb8(
+                frame.pixels(),
+                frame.width(),
+                frame.height(),
+                JpegOptions {
+                    quality: FULL_SIZE_QUALITY,
+                    progressive: false,
+                },
+                &mut full_size,
+            )
+            .context("cannot encode interactive full-size generation")?;
+        let derivative_source = self
+            .jpeg
+            .decompress_rgb8(&full_size)
+            .context("cannot decode interactive full-size generation")?;
+        let resized = resize_long_edge(&derivative_source, request.image.size)
+            .context("cannot resize interactive preview")?;
+        let mut jpeg = Vec::new();
+        self.jpeg
+            .compress_rgb8(
+                resized.pixels(),
+                resized.width(),
+                resized.height(),
+                JpegOptions {
+                    quality: request.image.quality,
+                    progressive: false,
+                },
+                &mut jpeg,
+            )
+            .context("cannot encode interactive preview JPEG")?;
+        Ok(RenderedPreview {
+            jpeg,
+            width: resized.width(),
+            height: resized.height(),
         })
     }
 
@@ -578,6 +1268,34 @@ impl NativeRenderer {
             .context("native color pipeline produced an incomplete image")
     }
 
+    fn render_profile_source<Source, Cancellation>(
+        &self,
+        mut source: Source,
+        profile: &CreativeProfile,
+        settings: &DevelopSettingsRequest,
+        cancelled: &Cancellation,
+    ) -> Result<Rgb8Frame>
+    where
+        Source: CacheRowSource,
+        Cancellation: Fn() -> bool + Sync,
+    {
+        let [width, height] = source.dimensions();
+        let mut collector = Rgb8FrameCollector::new(width, height)
+            .context("cannot allocate preview RGB8 output")?;
+        render_tiles(
+            &mut source,
+            &mut collector,
+            profile,
+            develop_settings(settings),
+            self.tile_options,
+            cancelled,
+        )
+        .context("native cached preview color pipeline failed")?;
+        collector
+            .finish()
+            .context("native cached preview pipeline produced an incomplete image")
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn materialize_mraw_auxiliary<Cancellation>(
         &self,
@@ -887,7 +1605,7 @@ impl Drop for TransientDirectory {
                 tracing::warn!(
                     path = %self.path.display(),
                     %error,
-                    "cannot remove transient M-RAW directory"
+                    "cannot remove transient renderer directory"
                 );
             }
         }
@@ -927,6 +1645,91 @@ const fn oriented_dimensions(
     }
 }
 
+fn scale_preview_spatial_edits(
+    edits: &[SpatialEdit],
+    full_dimensions: [u32; 2],
+    preview_dimensions: [u32; 2],
+) -> Result<Vec<SpatialEdit>> {
+    if full_dimensions.contains(&0) || preview_dimensions.contains(&0) {
+        bail!("preview spatial-edit dimensions must be nonzero");
+    }
+    edits
+        .iter()
+        .map(|edit| match edit {
+            SpatialEdit::Crop(crop) => {
+                let (x, width) = scale_preview_interval(
+                    crop.x,
+                    crop.width,
+                    full_dimensions[0],
+                    preview_dimensions[0],
+                    "x",
+                )?;
+                let (y, height) = scale_preview_interval(
+                    crop.y,
+                    crop.height,
+                    full_dimensions[1],
+                    preview_dimensions[1],
+                    "y",
+                )?;
+                Ok(SpatialEdit::Crop(CropParameters {
+                    x,
+                    y,
+                    width,
+                    height,
+                }))
+            }
+            SpatialEdit::Rotate(parameters) => Ok(SpatialEdit::Rotate(parameters.clone())),
+            SpatialEdit::Mirror(parameters) => Ok(SpatialEdit::Mirror(parameters.clone())),
+        })
+        .collect()
+}
+
+fn scale_preview_interval(
+    start: u32,
+    length: u32,
+    full_length: u32,
+    preview_length: u32,
+    axis: &str,
+) -> Result<(u32, u32)> {
+    if length == 0 {
+        bail!("preview crop {axis} length must be nonzero");
+    }
+    let end = start
+        .checked_add(length)
+        .with_context(|| format!("preview crop {axis} range overflows"))?;
+    if end > full_length {
+        bail!(
+            "preview crop {axis} range {start}..{end} is outside full-resolution length {full_length}"
+        );
+    }
+    let scaled_start = round_scaled_coordinate(start, full_length, preview_length)?;
+    let scaled_end = round_scaled_coordinate(end, full_length, preview_length)?;
+    if scaled_end > scaled_start {
+        return Ok((scaled_start, scaled_end - scaled_start));
+    }
+    // A valid sub-preview-pixel crop must remain visible. At the far edge,
+    // move the one-pixel interval inward rather than creating an out-of-range
+    // start equal to the preview dimension.
+    Ok((scaled_start.min(preview_length - 1), 1))
+}
+
+fn round_scaled_coordinate(value: u32, source: u32, destination: u32) -> Result<u32> {
+    if source == 0 || destination == 0 || value > source {
+        bail!("invalid preview coordinate scaling domain");
+    }
+    let numerator = u128::from(value) * u128::from(destination);
+    let denominator = u128::from(source);
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let rounded =
+        if remainder * 2 > denominator || (remainder * 2 == denominator && quotient % 2 == 1) {
+            quotient + 1
+        } else {
+            quotient
+        };
+    u32::try_from(rounded).context("scaled preview coordinate overflows u32")
+}
+
 fn is_monochrome_profile(slug: &str) -> bool {
     matches!(
         slug,
@@ -944,6 +1747,44 @@ fn is_monochrome_profile(slug: &str) -> bool {
 fn smoothstep(value: f64, low: f64, high: f64) -> f64 {
     let position = ((value - low) / (high - low)).clamp(0.0, 1.0);
     position * position * (3.0 - 2.0 * position)
+}
+
+fn preview_white_balance_gain_ratios(as_shot: [f32; 4], requested: [f32; 4]) -> Result<[f32; 3]> {
+    let as_shot = normalized_libraw_gains(as_shot)?;
+    let requested = normalized_libraw_gains(requested)?;
+    let ratios = [
+        requested[0] / as_shot[0],
+        requested[1] / as_shot[1],
+        requested[2] / as_shot[2],
+    ];
+    if ratios
+        .iter()
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        bail!("interactive white-balance gain ratio is invalid");
+    }
+    Ok(ratios)
+}
+
+fn normalized_libraw_gains(mut values: [f32; 4]) -> Result<[f32; 3]> {
+    if values.iter().any(|value| !value.is_finite())
+        || values[..3].iter().any(|value| *value <= 0.0)
+        || values[3] < 0.0
+    {
+        bail!("interactive white-balance multipliers are invalid");
+    }
+    if values[3] == 0.0 {
+        values[3] = values[1];
+    }
+    let minimum = values.iter().copied().fold(f32::INFINITY, f32::min);
+    if !minimum.is_finite() || minimum <= 0.0 {
+        bail!("interactive white-balance normalization is invalid");
+    }
+    Ok([
+        values[0] / minimum,
+        values[1] / minimum,
+        values[2] / minimum,
+    ])
 }
 
 fn registered_fusion_mode(enabled: bool, scales: [f64; 3]) -> FusionMode {
@@ -1178,5 +2019,97 @@ mod tests {
                 fitted_scales_to_primary: [1.0, 4.0, 0.25]
             }
         );
+    }
+
+    #[test]
+    fn preview_crop_scales_canonical_full_resolution_edges() {
+        let edits = vec![SpatialEdit::Crop(CropParameters {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 6,
+        })];
+        let scaled = scale_preview_spatial_edits(&edits, [8, 8], [3, 3]).expect("scaled crop");
+        assert_eq!(
+            scaled,
+            vec![SpatialEdit::Crop(CropParameters {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 3,
+            })]
+        );
+
+        let last_pixel = vec![SpatialEdit::Crop(CropParameters {
+            x: 7,
+            y: 7,
+            width: 1,
+            height: 1,
+        })];
+        assert_eq!(
+            scale_preview_spatial_edits(&last_pixel, [8, 8], [3, 3]).expect("edge pixel"),
+            vec![SpatialEdit::Crop(CropParameters {
+                x: 2,
+                y: 2,
+                width: 1,
+                height: 1,
+            })]
+        );
+    }
+
+    #[test]
+    fn preview_crop_rejects_coordinates_outside_canonical_full_resolution() {
+        let edits = vec![SpatialEdit::Crop(CropParameters {
+            x: 7,
+            y: 0,
+            width: 2,
+            height: 1,
+        })];
+        assert!(scale_preview_spatial_edits(&edits, [8, 8], [3, 3]).is_err());
+    }
+
+    #[test]
+    fn staged_preview_can_be_read_without_publication_and_is_cleaned_on_drop() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let mut outputs = BTreeMap::new();
+        for (name, contents) in [
+            ("fullSize", b"full".as_slice()),
+            ("preview", b"jpeg".as_slice()),
+            ("thumbnail", b"thumb".as_slice()),
+        ] {
+            let staged = temporary.path().join(format!(".{name}.tmp"));
+            fs::write(&staged, contents).expect("staged fixture");
+            outputs.insert(
+                name,
+                StagedOutput {
+                    staged,
+                    final_path: temporary.path().join(format!("{name}.jpeg")),
+                    width: 3,
+                    height: 2,
+                },
+            );
+        }
+        let staged_paths = outputs
+            .values()
+            .map(|output| output.staged.clone())
+            .collect::<Vec<_>>();
+        let staged = StagedCommit {
+            outputs,
+            camera_model: "X-T5".to_owned(),
+            profile_slug: "nostalgic-neg".to_owned(),
+            render_revision: "a".repeat(64),
+            highlight_headroom_effective: true,
+            multi_raw_fusion_enabled: false,
+            full_resolution_demosaic: false,
+            published: false,
+        };
+        let preview = staged.read_staged_preview().expect("read preview");
+        assert_eq!(preview.jpeg, b"jpeg");
+        assert_eq!([preview.width, preview.height], [3, 2]);
+        drop(staged);
+        assert!(staged_paths.iter().all(|path| !path.exists()));
+        assert!(["fullSize.jpeg", "preview.jpeg", "thumbnail.jpeg"]
+            .iter()
+            .all(|name| !temporary.path().join(name).exists()));
     }
 }

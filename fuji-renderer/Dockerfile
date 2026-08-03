@@ -1,3 +1,5 @@
+# Python reference/fallback image. Production Compose selects
+# Containerfile.native; choose this file explicitly only for diagnostics.
 FROM python:3.11-slim-bookworm@sha256:e2d3af735aff6eeee600b1933bedd99da6645fedf572cc12ef4cc1331f2ceebe
 
 ENV HOME=/tmp \

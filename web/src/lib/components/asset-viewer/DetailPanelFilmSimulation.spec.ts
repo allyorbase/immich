@@ -1,7 +1,12 @@
 import { AssetEditAction, editAsset, getAssetEdits, type AssetEditActionItemResponseDto } from '@immich/sdk';
 import { fireEvent, render, waitFor } from '@testing-library/svelte';
 import { init, register, waitLocale } from 'svelte-i18n';
-import { createFujiDevelopParameters, defaultFujiDevelopSettings } from '$lib/utils/fuji-develop';
+import {
+  createFujiDevelopParameters,
+  defaultFujiDevelopSettings,
+  prepareFujiDevelopPreview,
+  renderFujiDevelopPreview,
+} from '$lib/utils/fuji-develop';
 import { assetFactory } from '@test-data/factories/asset-factory';
 import DetailPanelFilmSimulation from './DetailPanelFilmSimulation.svelte';
 
@@ -16,6 +21,15 @@ vi.mock('@immich/sdk', async (importOriginal) => {
     ...original,
     editAsset: vi.fn(),
     getAssetEdits: vi.fn(),
+  };
+});
+
+vi.mock('$lib/utils/fuji-develop', async (importOriginal) => {
+  const original = await importOriginal<typeof import('$lib/utils/fuji-develop')>();
+  return {
+    ...original,
+    prepareFujiDevelopPreview: vi.fn(),
+    renderFujiDevelopPreview: vi.fn(),
   };
 });
 
@@ -74,6 +88,16 @@ describe('DetailPanelFilmSimulation', () => {
     websocketMock.failed = undefined;
     vi.mocked(getAssetEdits).mockImplementation(({ id }) => Promise.resolve({ assetId: id, edits: [] }));
     vi.mocked(editAsset).mockResolvedValue({ assetId: 'edit-id', edits: [editAction('velvia-vivid')] });
+    vi.mocked(prepareFujiDevelopPreview).mockResolvedValue();
+    vi.mocked(renderFujiDevelopPreview).mockImplementation(({ sourceAssetId }) =>
+      Promise.resolve({
+        sourceAssetId,
+        blob: new Blob(['preview'], { type: 'image/jpeg' }),
+        width: 1440,
+        height: 960,
+        recipeRevision: 'a'.repeat(64),
+      }),
+    );
     setReadyEvent('raw-id', 'edit-id');
   });
 
@@ -130,6 +154,7 @@ describe('DetailPanelFilmSimulation', () => {
 
     expect(queryByTestId('fuji-raw-editor')).toBeNull();
     expect(getAssetEdits).not.toHaveBeenCalled();
+    expect(prepareFujiDevelopPreview).not.toHaveBeenCalled();
   });
 
   it('loads the recipe from the exact server-mapped JPEG while keeping the RAW banner immutable', async () => {
@@ -149,14 +174,31 @@ describe('DetailPanelFilmSimulation', () => {
     expect(await findByText('REALA ACE')).toBeTruthy();
     expect(getAssetEdits).toHaveBeenCalledOnce();
     expect(getAssetEdits).toHaveBeenCalledWith({ id: ordinaryJpeg.id });
+    expect(prepareFujiDevelopPreview).toHaveBeenCalledWith({ sourceAssetId: raw.id, signal: expect.any(AbortSignal) });
     const figure = baseElement.querySelector('[data-testid="film-simulation-graphic"]');
     expect(figure?.querySelector(':scope .classic-chrome-monogram')?.textContent).toBe('CC');
     expect(figure?.querySelector('title')?.textContent).toBe('Classic Chrome');
   });
 
-  it('creates an edit JPEG from the RAW and reports its exact ID after publication', async () => {
+  it('keeps editing available when an older sidecar cannot prepare a warm cache', async () => {
+    const raw = rawAsset();
+    vi.mocked(prepareFujiDevelopPreview).mockRejectedValue(new Error('prepare endpoint unavailable'));
+
+    const { getByRole } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: raw,
+      sourceAsset: raw,
+      isOwner: true,
+    });
+
+    await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
+    expect(prepareFujiDevelopPreview).toHaveBeenCalledOnce();
+  });
+
+  it('previews a film simulation without publishing, then creates the edit JPEG only on full render', async () => {
     const raw = rawAsset();
     const onDeveloped = vi.fn();
+    const onPreviewed = vi.fn();
     setReadyEvent(raw.id, 'edit-id');
 
     const { findByTestId, getByRole, getByText } = render(DetailPanelFilmSimulation, {
@@ -165,6 +207,7 @@ describe('DetailPanelFilmSimulation', () => {
       sourceAsset: raw,
       isOwner: true,
       onDeveloped,
+      onPreviewed,
     });
 
     expect(await findByTestId('fuji-develop-levels')).toBeTruthy();
@@ -172,6 +215,24 @@ describe('DetailPanelFilmSimulation', () => {
     await fireEvent.click(getByRole('button', { name: 'Choose' }));
     await fireEvent.click(getByText('Velvia'));
 
+    await waitFor(() => expect(renderFujiDevelopPreview).toHaveBeenCalledOnce());
+    expect(editAsset).not.toHaveBeenCalled();
+    expect(vi.mocked(renderFujiDevelopPreview).mock.calls[0][0]).toMatchObject({
+      sourceAssetId: raw.id,
+      edits: [
+        {
+          action: 'fuji_develop',
+          parameters: { profileSlug: 'velvia-vivid', processModel: 'lightroom-pv2012-independent-v6' },
+        },
+      ],
+    });
+    await waitFor(() =>
+      expect(onPreviewed).toHaveBeenCalledWith(
+        expect.objectContaining({ sourceAssetId: raw.id, width: 1440, height: 960 }),
+      ),
+    );
+
+    await fireEvent.click(getByRole('button', { name: 'Render full resolution' }));
     await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());
     expect(vi.mocked(editAsset).mock.calls[0][0]).toMatchObject({
       id: raw.id,
@@ -185,6 +246,33 @@ describe('DetailPanelFilmSimulation', () => {
       },
     });
     await waitFor(() => expect(onDeveloped).toHaveBeenCalledWith({ sourceAssetId: raw.id, editAssetId: 'edit-id' }));
+  });
+
+  it('debounces level changes into a preview without publishing an edit JPEG', async () => {
+    const raw = rawAsset();
+
+    const { findByTestId, getByLabelText } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: raw,
+      sourceAsset: raw,
+      isOwner: true,
+    });
+
+    await fireEvent.click(await findByTestId('fuji-develop-levels'));
+    await fireEvent.input(getByLabelText('Exposure'), { target: { value: '0.75' } });
+    await fireEvent.input(getByLabelText('Exposure'), { target: { value: '1.25' } });
+
+    await waitFor(() => expect(renderFujiDevelopPreview).toHaveBeenCalledOnce());
+    expect(editAsset).not.toHaveBeenCalled();
+    expect(vi.mocked(renderFujiDevelopPreview).mock.calls[0][0]).toMatchObject({
+      sourceAssetId: raw.id,
+      edits: [
+        {
+          action: 'fuji_develop',
+          parameters: { exposure: 1.25 },
+        },
+      ],
+    });
   });
 
   it('reuses the same published edit JPEG while authorizing further changes through the RAW', async () => {
@@ -203,6 +291,7 @@ describe('DetailPanelFilmSimulation', () => {
     await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
     await fireEvent.click(getByRole('button', { name: 'Choose' }));
     await fireEvent.click(getByText('Velvia'));
+    await fireEvent.click(getByRole('button', { name: 'Render full resolution' }));
 
     await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());
     expect(vi.mocked(editAsset).mock.calls[0][0].id).toBe(raw.id);
@@ -227,6 +316,7 @@ describe('DetailPanelFilmSimulation', () => {
     await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
     await fireEvent.click(getByRole('button', { name: 'Choose' }));
     await fireEvent.click(getByText('Velvia'));
+    await fireEvent.click(getByRole('button', { name: 'Render full resolution' }));
 
     await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());
     expect(vi.mocked(editAsset).mock.calls[0][0].id).toBe(raw.id);

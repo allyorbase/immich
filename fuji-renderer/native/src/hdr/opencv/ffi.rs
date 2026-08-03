@@ -161,11 +161,11 @@ impl OpenCvApi {
     }
 
     pub(super) fn runtime(&self) -> Result<RuntimeInfo, String> {
-        let mut version = [0_i8; 128];
-        let mut framework = [0_i8; 128];
+        let mut version = c_char_buffer::<128>();
+        let mut framework = c_char_buffer::<128>();
         let mut reported_threads = 0_u32;
         let mut opencl = 0_u32;
-        let mut error = [0_i8; ERROR_BYTES];
+        let mut error = c_char_buffer::<ERROR_BYTES>();
         // SAFETY: Every output points to writable storage of the supplied
         // length and the bridge guarantees NUL termination.
         let status = unsafe {
@@ -196,7 +196,7 @@ impl OpenCvApi {
         destination: &mut [f32],
     ) -> Result<(), String> {
         let path = path_string(source.path())?;
-        let mut error = [0_i8; ERROR_BYTES];
+        let mut error = c_char_buffer::<ERROR_BYTES>();
         let info = source.info();
         // SAFETY: Rust validates source metadata and destination length. The
         // C bridge independently revalidates the file and all buffer bounds.
@@ -225,7 +225,7 @@ impl OpenCvApi {
         dimensions: [u32; 2],
     ) -> Result<RegistrationInfo, String> {
         let mut output = RawSmallRegistration::default();
-        let mut error = [0_i8; ERROR_BYTES];
+        let mut error = c_char_buffer::<ERROR_BYTES>();
         // SAFETY: Both images have width*height initialized samples and output
         // points to its exact C-compatible representation.
         let status = unsafe {
@@ -283,7 +283,7 @@ impl OpenCvApi {
             affine[1][1],
             affine[1][2],
         ];
-        let mut error = [0_i8; ERROR_BYTES];
+        let mut error = c_char_buffer::<ERROR_BYTES>();
         let info = source.info();
         // SAFETY: The bridge receives exact buffer lengths and independently
         // checks file size, row range, channel count, and output capacity.
@@ -310,6 +310,10 @@ impl OpenCvApi {
         };
         status_result(status, &error)
     }
+}
+
+fn c_char_buffer<const N: usize>() -> [c_char; N] {
+    [0 as c_char; N]
 }
 
 fn path_string(path: &Path) -> Result<CString, String> {
@@ -348,4 +352,17 @@ fn c_string(buffer: &[c_char]) -> Result<String, String> {
     Ok(unsafe { CStr::from_ptr(buffer.as_ptr()) }
         .to_string_lossy()
         .into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{c_char, c_char_buffer, c_string};
+
+    #[test]
+    fn bridge_string_buffers_use_the_platform_c_char_type() {
+        let mut buffer = c_char_buffer::<3>();
+        buffer[0] = b'o' as c_char;
+        buffer[1] = b'k' as c_char;
+        assert_eq!(c_string(&buffer).expect("terminated C string"), "ok");
+    }
 }

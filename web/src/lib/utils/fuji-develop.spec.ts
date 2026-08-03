@@ -8,10 +8,16 @@ import {
   isFujiDevelopParameters,
   isSupportedFujiRawAsset,
   mergeFujiDevelopEdit,
+  prepareFujiDevelopPreview,
+  renderFujiDevelopPreview,
   type StoredAssetEdit,
 } from './fuji-develop';
 
 describe('Fuji RAW development utilities', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it('validates the versioned renderer parameter contract', () => {
     const parameters = createFujiDevelopParameters('nostalgic-neg', defaultFujiDevelopSettings());
 
@@ -72,5 +78,95 @@ describe('Fuji RAW development utilities', () => {
 
     const secondRaw = { ...raw, id: 'second-raw-id' };
     expect(findFujiDevelopSourceAsset(jpeg, { ...stack, assets: [raw, secondRaw, jpeg] })).toBeUndefined();
+  });
+
+  it('requests a bounded transient JPEG preview without sending persisted edit IDs', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(new Uint8Array([255, 216, 255, 217]), {
+        status: 200,
+        headers: {
+          'content-type': 'image/jpeg',
+          'content-length': '4',
+          'x-fuji-image-width': '1440',
+          'x-fuji-image-height': '960',
+          'x-fuji-recipe-revision': 'b'.repeat(64),
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const parameters = createFujiDevelopParameters('nostalgic-neg', defaultFujiDevelopSettings());
+
+    const result = await renderFujiDevelopPreview({
+      sourceAssetId: 'raw/id',
+      edits: [{ id: 'database-only-id', action: FUJI_DEVELOP_ACTION, parameters }],
+    });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/assets\/raw%2Fid\/edits\/preview$/);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: 'POST',
+      headers: { accept: 'image/jpeg', 'content-type': 'application/json' },
+      cache: 'no-store',
+    });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      edits: [{ action: FUJI_DEVELOP_ACTION, parameters }],
+    });
+    expect(result).toMatchObject({ sourceAssetId: 'raw/id', width: 1440, height: 960, recipeRevision: 'b'.repeat(64) });
+    expect(result.blob.type).toBe('image/jpeg');
+    expect(result.blob.size).toBe(4);
+  });
+
+  it('starts a non-publishing source preparation request', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        cacheKey: 'c'.repeat(64),
+        state: 'ready',
+        cameraModel: 'X-T5',
+        width: 1449,
+        height: 966,
+        cacheHit: false,
+        elapsedMs: 123,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await prepareFujiDevelopPreview({ sourceAssetId: 'raw/id' });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/assets\/raw%2Fid\/edits\/preview\/prepare$/);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: 'POST',
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+    });
+  });
+
+  it('rejects preview responses that do not satisfy the binary response contract', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('not a jpeg', {
+          status: 200,
+          headers: {
+            'content-type': 'text/plain',
+            'x-fuji-image-width': '1440',
+            'x-fuji-image-height': '960',
+            'x-fuji-recipe-revision': 'b'.repeat(64),
+          },
+        }),
+      ),
+    );
+
+    await expect(
+      renderFujiDevelopPreview({
+        sourceAssetId: 'raw-id',
+        edits: [
+          {
+            action: FUJI_DEVELOP_ACTION,
+            parameters: createFujiDevelopParameters('nostalgic-neg', defaultFujiDevelopSettings()),
+          },
+        ],
+      }),
+    ).rejects.toThrow('not a JPEG');
   });
 });

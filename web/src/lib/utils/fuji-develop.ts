@@ -1,4 +1,4 @@
-import type { AssetResponseDto, StackResponseDto } from '@immich/sdk';
+import { getBaseUrl, type AssetResponseDto, type StackResponseDto } from '@immich/sdk';
 import { getFilenameExtension } from '$lib/utils/asset-utils';
 import { getFilmSimulationGraphic, isFujiFilmSimulationSlug, type FujiFilmSimulationSlug } from './film-simulation';
 
@@ -38,6 +38,104 @@ export type FujiDevelopEdit = StoredAssetEdit & {
 export type FujiDevelopedAsset = {
   sourceAssetId: string;
   editAssetId: string;
+};
+
+export type FujiDevelopPreview = {
+  sourceAssetId: string;
+  blob: Blob;
+  width: number;
+  height: number;
+  recipeRevision: string;
+};
+
+const FUJI_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+const LOWER_HEX_64 = /^[0-9a-f]{64}$/;
+
+/** Best-effort editor warm-up; failures must never disable the exact preview path. */
+export const prepareFujiDevelopPreview = async ({
+  sourceAssetId,
+  signal,
+}: {
+  sourceAssetId: string;
+  signal?: AbortSignal;
+}): Promise<void> => {
+  const baseUrl = getBaseUrl().replace(/\/$/, '');
+  const response = await fetch(`${baseUrl}/assets/${encodeURIComponent(sourceAssetId)}/edits/preview/prepare`, {
+    method: 'POST',
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+    signal,
+  });
+  if (!response.ok) {
+    const responseText = await response.text();
+    const detail = responseText.slice(0, 500);
+    throw new Error(`Fuji RAW preview preparation failed with status ${response.status}${detail ? `: ${detail}` : ''}`);
+  }
+  await response.json();
+};
+
+const requirePositiveIntegerHeader = (response: Response, name: string): number => {
+  const rawValue = response.headers.get(name);
+  const value = rawValue ? Number(rawValue) : NaN;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`Fuji RAW preview response has an invalid ${name} header`);
+  }
+  return value;
+};
+
+/**
+ * Request an ephemeral display-sized render. The response is never registered
+ * as an Immich asset; only the explicit full-resolution action persists edits.
+ */
+export const renderFujiDevelopPreview = async ({
+  sourceAssetId,
+  edits,
+  signal,
+}: {
+  sourceAssetId: string;
+  edits: readonly StoredAssetEdit[];
+  signal?: AbortSignal;
+}): Promise<FujiDevelopPreview> => {
+  const baseUrl = getBaseUrl().replace(/\/$/, '');
+  const response = await fetch(`${baseUrl}/assets/${encodeURIComponent(sourceAssetId)}/edits/preview`, {
+    method: 'POST',
+    headers: { accept: 'image/jpeg', 'content-type': 'application/json' },
+    body: JSON.stringify({ edits: edits.map(({ action, parameters }) => ({ action, parameters })) }),
+    cache: 'no-store',
+    signal,
+  });
+
+  if (!response.ok) {
+    const responseText = await response.text();
+    const detail = responseText.slice(0, 500);
+    throw new Error(`Fuji RAW preview failed with status ${response.status}${detail ? `: ${detail}` : ''}`);
+  }
+  if (response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'image/jpeg') {
+    throw new Error('Fuji RAW preview response is not a JPEG');
+  }
+
+  const recipeRevision = response.headers.get('x-fuji-recipe-revision') ?? '';
+  if (!LOWER_HEX_64.test(recipeRevision)) {
+    throw new Error('Fuji RAW preview response has an invalid recipe revision');
+  }
+  const width = requirePositiveIntegerHeader(response, 'x-fuji-image-width');
+  const height = requirePositiveIntegerHeader(response, 'x-fuji-image-height');
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null) {
+    if (!/^[1-9][0-9]*$/.test(contentLength)) {
+      throw new Error('Fuji RAW preview response has an invalid content-length header');
+    }
+    const declaredLength = Number(contentLength);
+    if (!Number.isSafeInteger(declaredLength) || declaredLength <= 0 || declaredLength > FUJI_PREVIEW_MAX_BYTES) {
+      throw new Error('Fuji RAW preview response exceeds the size limit');
+    }
+  }
+
+  const blob = await response.blob();
+  if (blob.size === 0 || blob.size > FUJI_PREVIEW_MAX_BYTES) {
+    throw new Error('Fuji RAW preview response exceeds the size limit');
+  }
+  return { sourceAssetId, blob, width, height, recipeRevision };
 };
 
 export const FUJI_DEVELOP_CONTROL_CONFIG = {

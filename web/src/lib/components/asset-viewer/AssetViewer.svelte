@@ -26,7 +26,7 @@
   import { navigateToAsset } from '$lib/utils/asset-utils';
   import { handleError } from '$lib/utils/handle-error';
   import { navigate } from '$lib/utils/navigation';
-  import type { FujiDevelopedAsset } from '$lib/utils/fuji-develop';
+  import type { FujiDevelopedAsset, FujiDevelopPreview } from '$lib/utils/fuji-develop';
   import { InvocationTracker } from '$lib/utils/invocationTracker';
   import { SlideshowHistory } from '$lib/utils/slideshow-history';
   import { toTimelineAsset } from '$lib/utils/timeline-util';
@@ -107,6 +107,7 @@
 
   let previewStackedAsset: AssetResponseDto | undefined = $state();
   let stack: StackResponseDto | null = $state(null);
+  let fujiPreview: { sourceAssetId: string; url: string; width: number; height: number } | undefined = $state();
 
   const asset = $derived(previewStackedAsset ?? cursor.current);
   const nextAsset = $derived(cursor.nextAsset);
@@ -190,6 +191,7 @@
   });
 
   onDestroy(() => {
+    clearFujiPreview();
     activityManager.reset();
     assetViewerManager.resetPanelState();
     syncAssetViewerOpenClass(false);
@@ -373,6 +375,7 @@
   };
 
   const handleFujiDeveloped = async ({ sourceAssetId, editAssetId }: FujiDevelopedAsset) => {
+    clearFujiPreview(sourceAssetId);
     previewStackedAsset = undefined;
 
     // The generated JPEG is a real stack member with its own URL. Fetch the
@@ -396,6 +399,28 @@
     assetViewerManager.setAsset(editAsset);
     await navigate({ targetRoute: 'current', assetId: editAsset.id });
   };
+
+  const clearFujiPreview = (sourceAssetId?: string) => {
+    if (!fujiPreview || (sourceAssetId && fujiPreview.sourceAssetId !== sourceAssetId)) {
+      return;
+    }
+    URL.revokeObjectURL(fujiPreview.url);
+    fujiPreview = undefined;
+  };
+
+  const handleFujiPreviewed = ({ sourceAssetId, blob, width, height }: FujiDevelopPreview) => {
+    clearFujiPreview();
+    fujiPreview = { sourceAssetId, url: URL.createObjectURL(blob), width, height };
+  };
+
+  let fujiPreviewCursorId = $state(cursor.current.id);
+  $effect(() => {
+    const cursorId = cursor.current.id;
+    if (cursorId !== fujiPreviewCursorId) {
+      fujiPreviewCursorId = cursorId;
+      clearFujiPreview();
+    }
+  });
 
   let isFullScreen = $derived(!!fullscreenElement);
 
@@ -599,7 +624,12 @@
     {:else if viewerKind === 'CropArea'}
       <CropArea {asset} />
     {:else if viewerKind === 'PhotoViewer'}
-      <PhotoViewer cursor={{ ...cursor, current: asset }} {sharedLink} {onSwipe} />
+      <PhotoViewer
+        cursor={{ ...cursor, current: asset }}
+        {sharedLink}
+        {onSwipe}
+        previewSource={previewStackedAsset ? undefined : fujiPreview}
+      />
     {:else if viewerKind === 'VideoViewer'}
       <VideoViewer
         {asset}
@@ -656,7 +686,14 @@
       translate="yes"
     >
       {#if showDetailPanel}
-        <DetailPanel {asset} {stack} currentAlbum={album} onFujiDeveloped={handleFujiDeveloped} />
+        <DetailPanel
+          {asset}
+          {stack}
+          currentAlbum={album}
+          onFujiDeveloped={handleFujiDeveloped}
+          onFujiPreviewed={handleFujiPreviewed}
+          onFujiPreviewCleared={clearFujiPreview}
+        />
       {:else if assetViewerManager.isShowEditor}
         <EditorPanel {asset} onClose={closeEditor} />
       {/if}

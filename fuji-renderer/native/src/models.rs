@@ -92,6 +92,14 @@ fn is_default_render_scale(value: &f32) -> bool {
     *value == default_render_scale()
 }
 
+const fn default_preview_render_scale() -> f32 {
+    0.1875
+}
+
+fn is_default_preview_render_scale(value: &f32) -> bool {
+    *value == default_preview_render_scale()
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevelopSettingsRequest {
@@ -432,6 +440,11 @@ pub struct PreviewRequest {
     pub source_checksum: String,
     pub recipe_revision: String,
     pub profile_slug: String,
+    #[serde(
+        default = "default_preview_render_scale",
+        skip_serializing_if = "is_default_preview_render_scale"
+    )]
+    render_scale: f32,
     pub settings: DevelopSettingsRequest,
     #[serde(default)]
     pub spatial_edits: Vec<SpatialEdit>,
@@ -439,11 +452,20 @@ pub struct PreviewRequest {
 }
 
 impl PreviewRequest {
+    pub const fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
     pub fn validate(&self) -> Result<(), ModelValidationError> {
         check_string("inputPath", &self.input_path, 4_096)?;
         check_lower_hex("sourceChecksum", &self.source_checksum, &[40, 64])?;
         check_lower_hex("recipeRevision", &self.recipe_revision, &[64])?;
         check_profile_slug(&self.profile_slug)?;
+        if !self.render_scale.is_finite() || self.render_scale <= 0.0 || self.render_scale > 0.5 {
+            return Err(ModelValidationError(
+                "renderScale must be finite, greater than 0, and at most 0.5".to_owned(),
+            ));
+        }
         self.settings.validate()?;
         validate_spatial_edits(&self.spatial_edits)?;
         self.image.validate()
@@ -695,6 +717,33 @@ mod tests {
         });
         let request: PreviewRequest = serde_json::from_value(value.clone()).expect("preview");
         request.validate().expect("valid preview request");
+        assert_eq!(request.render_scale(), 0.1875);
+        assert!(serde_json::to_value(&request)
+            .expect("serialize preview")
+            .get("renderScale")
+            .is_none());
+
+        let mut scaled = value.clone();
+        scaled["renderScale"] = json!(0.25);
+        let request: PreviewRequest = serde_json::from_value(scaled).expect("scaled preview");
+        request.validate().expect("valid scaled preview");
+        assert_eq!(request.render_scale(), 0.25);
+        assert_eq!(
+            serde_json::to_value(&request).expect("serialize scaled preview")["renderScale"],
+            json!(0.25)
+        );
+
+        for invalid_scale in [0.0, -0.1, 0.500_001, f32::NAN, f32::INFINITY] {
+            let mut invalid = request.clone();
+            invalid.render_scale = invalid_scale;
+            assert_eq!(
+                invalid
+                    .validate()
+                    .expect_err("invalid preview render scale")
+                    .to_string(),
+                "renderScale must be finite, greater than 0, and at most 0.5"
+            );
+        }
 
         let mut invalid = value;
         invalid["image"]["format"] = json!("webp");

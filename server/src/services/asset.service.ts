@@ -1,4 +1,11 @@
-import { BadRequestException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import _ from 'lodash';
 import { DateTime, Duration } from 'luxon';
 import { JOBS_ASSET_PAGINATION_SIZE } from 'src/constants';
@@ -26,6 +33,7 @@ import {
   AssetEditActionItem,
   AssetEditsCreateDto,
   AssetEditsResponseDto,
+  FujiDevelopParametersSchema,
   PersistedAssetEditActionItem,
 } from 'src/dtos/editing.dto';
 import { AssetOcrResponseDto } from 'src/dtos/ocr.dto';
@@ -34,11 +42,13 @@ import {
   AssetStatus,
   AssetType,
   AssetVisibility,
+  ImageFormat,
   JobName,
   JobStatus,
   Permission,
   QueueName,
 } from 'src/enum';
+import { FujiPreviewQueueFullError, FujiRenderSupersededError } from 'src/repositories/media.repository';
 import { BaseService } from 'src/services/base.service';
 import { JobItem, JobOf } from 'src/types';
 import { requireElevatedPermission } from 'src/utils/access';
@@ -52,7 +62,7 @@ import {
 } from 'src/utils/asset.util';
 import { updateLockedColumns } from 'src/utils/database';
 import { extractTimeZone } from 'src/utils/date';
-import { getAssetEditRevision } from 'src/utils/editor';
+import { getAssetEditRevision, getSpatialAssetEdits } from 'src/utils/editor';
 import { mimeTypes } from 'src/utils/mime-types';
 import { transformOcrBoundingBox } from 'src/utils/transform';
 
@@ -60,6 +70,20 @@ const requireFujiRenderer = () => {
   if (process.env.IMMICH_FUJI_RENDERER_ENABLED !== 'true' || !process.env.IMMICH_FUJI_RENDERER_URL?.trim()) {
     throw new ServiceUnavailableException('Fuji RAW renderer is not enabled');
   }
+};
+
+const FUJI_PREVIEW_RENDER_SCALE = 3 / 16;
+
+const roundTiesToEven = (value: number) => {
+  const lower = Math.floor(value);
+  const fraction = value - lower;
+  if (fraction < 0.5) {
+    return lower;
+  }
+  if (fraction > 0.5) {
+    return lower + 1;
+  }
+  return lower % 2 === 0 ? lower : lower + 1;
 };
 
 const isSupportedFujiRaw = (asset: { originalFileName: string; make?: string | null; model?: string | null }) => {
@@ -70,6 +94,32 @@ const isSupportedFujiRaw = (asset: { originalFileName: string; make?: string | n
     asset.make?.trim().toUpperCase() === 'FUJIFILM' &&
     (cameraModel === 'X-T5' || cameraModel === 'X100VI')
   );
+};
+
+const canonicalJson = (value: unknown): string => {
+  if (value === null || typeof value !== 'object') {
+    const encoded = JSON.stringify(value);
+    if (encoded === undefined) {
+      throw new Error('Fuji preview recipe contains a non-serializable value');
+    }
+    return encoded;
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+    .join(',')}}`;
+};
+
+const checksumToHex = (checksum: Buffer | string): string => {
+  const value = (Buffer.isBuffer(checksum) ? checksum.toString('hex') : checksum.replace(/^\\x/, '')).toLowerCase();
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)) {
+    throw new Error('Fuji RAW source has an invalid checksum');
+  }
+  return value;
 };
 
 @Injectable()
@@ -657,6 +707,34 @@ export class AssetService extends BaseService {
     requestedAssetId: string,
     edits: AssetEditActionItem[],
   ): Promise<AssetEditsResponseDto> {
+    const source = await this.getValidatedFujiSource(auth, requestedAssetId, edits);
+
+    const pendingEdits: PersistedAssetEditActionItem[] = edits.map((edit) => ({
+      id: this.cryptoRepository.randomUUID(),
+      ...edit,
+    })) as PersistedAssetEditActionItem[];
+    const revision = getAssetEditRevision(pendingEdits);
+    const request = await this.assetRepository.requestFujiEdit({
+      sourceAssetId: source.id,
+      proposedEditAssetId: this.cryptoRepository.randomUUID(),
+      pendingEdits,
+      requestedRevision: revision,
+    });
+
+    await this.jobRepository.queue({
+      name: JobName.AssetEditThumbnailGeneration,
+      data: {
+        id: request.editAssetId,
+        fujiSourceId: source.id,
+        revision,
+        cleanupFuji: true,
+      },
+    });
+
+    return { assetId: request.editAssetId, edits: pendingEdits };
+  }
+
+  private async getValidatedFujiSource(auth: AuthDto, requestedAssetId: string, edits: AssetEditActionItem[]) {
     requireFujiRenderer();
 
     const source = await this.resolveFujiSource(requestedAssetId);
@@ -694,29 +772,90 @@ export class AssetService extends BaseService {
       }
     }
 
-    const pendingEdits: PersistedAssetEditActionItem[] = edits.map((edit) => ({
-      id: this.cryptoRepository.randomUUID(),
-      ...edit,
-    })) as PersistedAssetEditActionItem[];
-    const revision = getAssetEditRevision(pendingEdits);
-    const request = await this.assetRepository.requestFujiEdit({
-      sourceAssetId: source.id,
-      proposedEditAssetId: this.cryptoRepository.randomUUID(),
-      pendingEdits,
-      requestedRevision: revision,
-    });
+    return source;
+  }
 
-    await this.jobRepository.queue({
-      name: JobName.AssetEditThumbnailGeneration,
-      data: {
-        id: request.editAssetId,
-        fujiSourceId: source.id,
-        revision,
-        cleanupFuji: true,
-      },
-    });
+  async prepareFujiAsset(auth: AuthDto, id: string, cancellation?: AbortSignal) {
+    await this.requireAccess({ auth, permission: Permission.AssetEditCreate, ids: [id] });
 
-    return { assetId: request.editAssetId, edits: pendingEdits };
+    const source = await this.getValidatedFujiSource(auth, id, []);
+    const { width, height } = getDimensions(source.asset);
+    const fullLongEdge = Math.max(width, height);
+    if (fullLongEdge <= 0) {
+      throw new BadRequestException('Asset dimensions are not available for preview preparation');
+    }
+    const maxLongEdge = Math.max(1, roundTiesToEven(fullLongEdge * FUJI_PREVIEW_RENDER_SCALE));
+
+    try {
+      return await this.mediaRepository.prepareFujiPreview(
+        {
+          sourceId: source.id,
+          inputPath: source.asset.originalPath,
+          sourceChecksum: checksumToHex(source.asset.checksum),
+          maxLongEdge,
+        },
+        cancellation,
+      );
+    } catch (error) {
+      if (error instanceof FujiRenderSupersededError) {
+        throw new ConflictException(error.message);
+      }
+      if (error instanceof FujiPreviewQueueFullError) {
+        throw new HttpException(error.message, HttpStatus.TOO_MANY_REQUESTS);
+      }
+      throw error;
+    }
+  }
+
+  async previewFujiAsset(auth: AuthDto, id: string, dto: AssetEditsCreateDto, cancellation?: AbortSignal) {
+    await this.requireAccess({ auth, permission: Permission.AssetEditCreate, ids: [id] });
+
+    const edits = dto.edits as AssetEditActionItem[];
+    const fujiEdit = edits.find((edit) => edit.action === AssetEditAction.FujiDevelop);
+    if (!fujiEdit) {
+      throw new BadRequestException('Fuji preview requires a Fuji development edit');
+    }
+    const source = await this.getValidatedFujiSource(auth, id, edits);
+    const parameters = FujiDevelopParametersSchema.parse(fujiEdit.parameters);
+    const requestId = this.cryptoRepository.randomUUID();
+    const recipeRevision = this.cryptoRepository.hashSha256(canonicalJson(edits)).toString('hex');
+
+    try {
+      return await this.mediaRepository.renderFujiPreview(
+        {
+          requestId,
+          sourceId: source.id,
+          inputPath: source.asset.originalPath,
+          sourceChecksum: checksumToHex(source.asset.checksum),
+          recipeRevision,
+          profileSlug: parameters.profileSlug,
+          renderScale: FUJI_PREVIEW_RENDER_SCALE,
+          settings: {
+            exposure: parameters.exposure,
+            contrast: parameters.contrast,
+            highlights: parameters.highlights,
+            shadows: parameters.shadows,
+            whites: parameters.whites,
+            blacks: parameters.blacks,
+            temperature: parameters.temperature,
+            tint: parameters.tint,
+            vibrance: parameters.vibrance,
+            saturation: parameters.saturation,
+          },
+          spatialEdits: getSpatialAssetEdits(edits),
+          image: { format: ImageFormat.Jpeg, quality: 85, size: 1440 },
+        },
+        cancellation,
+      );
+    } catch (error) {
+      if (error instanceof FujiRenderSupersededError) {
+        throw new ConflictException(error.message);
+      }
+      if (error instanceof FujiPreviewQueueFullError) {
+        throw new HttpException(error.message, HttpStatus.TOO_MANY_REQUESTS);
+      }
+      throw error;
+    }
   }
 
   async editAsset(auth: AuthDto, id: string, dto: AssetEditsCreateDto): Promise<AssetEditsResponseDto> {

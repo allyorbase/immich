@@ -14,8 +14,11 @@
     isFujiDevelopParameters,
     isSupportedFujiRawAsset,
     mergeFujiDevelopEdit,
+    prepareFujiDevelopPreview,
+    renderFujiDevelopPreview,
     type FujiDevelopedAsset,
     type FujiDevelopParameters,
+    type FujiDevelopPreview,
     type FujiDevelopSettings,
     type StoredAssetEdit,
   } from '$lib/utils/fuji-develop';
@@ -29,6 +32,7 @@
   import { handleError } from '$lib/utils/handle-error';
   import { editAsset, getAssetEdits, type AssetEditsCreateDto, type AssetResponseDto } from '@immich/sdk';
   import { toastManager } from '@immich/ui';
+  import { onDestroy } from 'svelte';
   import { t } from 'svelte-i18n';
 
   interface Props {
@@ -38,11 +42,23 @@
     isOwner?: boolean;
     developEnabled?: boolean;
     onDeveloped?: (result: FujiDevelopedAsset) => Promise<void> | void;
+    onPreviewed?: (result: FujiDevelopPreview) => Promise<void> | void;
+    onPreviewCleared?: (sourceAssetId: string) => Promise<void> | void;
   }
 
   type RenderState = 'idle' | 'rendering' | 'pending' | 'ready' | 'error';
+  type PreviewState = 'idle' | 'waiting' | 'rendering' | 'ready' | 'error';
 
-  let { filmMode, asset, sourceAsset, isOwner = false, developEnabled = true, onDeveloped }: Props = $props();
+  let {
+    filmMode,
+    asset,
+    sourceAsset,
+    isOwner = false,
+    developEnabled = true,
+    onDeveloped,
+    onPreviewed,
+    onPreviewCleared,
+  }: Props = $props();
   let selectorOpen = $state(false);
   let levelsOpen = $state(false);
   let isLoading = $state(false);
@@ -50,14 +66,21 @@
   let loadError = $state('');
   let applyError = $state('');
   let renderState = $state<RenderState>('idle');
+  let previewState = $state<PreviewState>('idle');
+  let previewError = $state('');
   let storedEdits = $state<StoredAssetEdit[]>([]);
   let editAssetId = $state<string>();
   let settings = $state<FujiDevelopSettings>(defaultFujiDevelopSettings());
   let profileSlug = $state<FujiFilmSimulationSlug>(getAsShotFujiProfileSlug(filmMode));
   let savedSignature = $state<string>();
+  let initialDraftSignature = $state<string>();
   let hasUnpublishedEdit = $state(false);
   let loadSequence = 0;
   let applySequence = 0;
+  let previewSequence = 0;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let previewAbort: AbortController | undefined;
+  let prepareAbort: AbortController | undefined;
 
   let canEdit = $derived(
     Boolean(
@@ -70,6 +93,7 @@
     ),
   );
   let isApplying = $derived(Boolean(sourceAsset?.id && activeApply?.sourceAssetId === sourceAsset.id));
+  let isPreviewing = $derived(previewState === 'waiting' || previewState === 'rendering');
   let selectedGraphic = $derived(getFilmSimulationBySlug(profileSlug));
   // This banner describes immutable camera EXIF. The requested development
   // profile is shown separately below and must never masquerade as the RAW's
@@ -85,6 +109,36 @@
     !isLoading &&
       (hasUnpublishedEdit || savedSignature === undefined || savedSignature !== fujiDevelopSignature(draftParameters)),
   );
+
+  const cancelPreviewRequest = () => {
+    previewSequence++;
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = undefined;
+    }
+    previewAbort?.abort();
+    previewAbort = undefined;
+  };
+
+  const cancelPreviewPreparation = () => {
+    prepareAbort?.abort();
+    prepareAbort = undefined;
+  };
+
+  const startPreviewPreparation = (sourceAssetId: string) => {
+    cancelPreviewPreparation();
+    const controller = new AbortController();
+    prepareAbort = controller;
+    void prepareFujiDevelopPreview({ sourceAssetId, signal: controller.signal })
+      // Python/older sidecars may not expose /prepare. This optimization is
+      // deliberately best-effort; /preview remains the authoritative path.
+      .catch(() => undefined)
+      .finally(() => {
+        if (prepareAbort === controller) {
+          prepareAbort = undefined;
+        }
+      });
+  };
 
   const toStoredEdits = (edits: Array<{ id?: string; action: unknown; parameters: unknown }>): StoredAssetEdit[] =>
     edits
@@ -107,10 +161,19 @@
     saturation: parameters.saturation,
   });
 
-  const loadEdits = async (selectedAsset: AssetResponseDto, asShotSlug: FujiFilmSimulationSlug, sequence: number) => {
+  const loadEdits = async (
+    selectedAsset: AssetResponseDto,
+    source: AssetResponseDto,
+    asShotSlug: FujiFilmSimulationSlug,
+    sequence: number,
+  ) => {
+    cancelPreviewRequest();
+    startPreviewPreparation(source.id);
     isLoading = true;
     loadError = '';
     applyError = '';
+    previewError = '';
+    previewState = 'idle';
     selectorOpen = false;
     renderState = 'idle';
 
@@ -130,6 +193,7 @@
       profileSlug = developEdit?.parameters.profileSlug ?? asShotSlug;
       settings = developEdit ? settingsFromParameters(developEdit.parameters) : defaultFujiDevelopSettings();
       savedSignature = developEdit ? fujiDevelopSignature(developEdit.parameters) : undefined;
+      initialDraftSignature = fujiDevelopSignature(createFujiDevelopParameters(profileSlug, settings));
       hasUnpublishedEdit = false;
       renderState = developEdit ? 'ready' : 'idle';
     } catch (error) {
@@ -141,6 +205,7 @@
         profileSlug = asShotSlug;
         settings = defaultFujiDevelopSettings();
         savedSignature = undefined;
+        initialDraftSignature = fujiDevelopSignature(createFujiDevelopParameters(profileSlug, settings));
         hasUnpublishedEdit = false;
       }
     } finally {
@@ -157,23 +222,106 @@
     const sequence = ++loadSequence;
 
     if (!selectedAsset || !source) {
+      const resetSettings = defaultFujiDevelopSettings();
+      cancelPreviewRequest();
+      cancelPreviewPreparation();
       storedEdits = [];
       editAssetId = undefined;
       profileSlug = asShotSlug;
-      settings = defaultFujiDevelopSettings();
+      settings = resetSettings;
       savedSignature = undefined;
+      initialDraftSignature = fujiDevelopSignature(createFujiDevelopParameters(asShotSlug, resetSettings));
       hasUnpublishedEdit = false;
       isLoading = false;
       return;
     }
 
-    void loadEdits(selectedAsset, asShotSlug, sequence);
+    void loadEdits(selectedAsset, source, asShotSlug, sequence);
     return () => {
       if (loadSequence === sequence) {
         loadSequence++;
       }
+      cancelPreviewRequest();
+      cancelPreviewPreparation();
     };
   });
+
+  const clearTransientPreview = () => {
+    cancelPreviewRequest();
+    previewState = 'idle';
+    previewError = '';
+    if (sourceAsset) {
+      void onPreviewCleared?.(sourceAsset.id);
+    }
+  };
+
+  const renderDraftPreview = async (
+    parameters: FujiDevelopParameters,
+    mergedEdits: StoredAssetEdit[],
+    sourceAssetId: string,
+    sequence: number,
+  ) => {
+    const controller = new AbortController();
+    previewAbort = controller;
+    previewTimer = undefined;
+    previewState = 'rendering';
+    previewError = '';
+
+    try {
+      const result = await renderFujiDevelopPreview({
+        sourceAssetId,
+        edits: mergedEdits,
+        signal: controller.signal,
+      });
+      if (sequence !== previewSequence || sourceAsset?.id !== sourceAssetId) {
+        return;
+      }
+      await onPreviewed?.(result);
+      if (sequence === previewSequence && sourceAsset?.id === sourceAssetId) {
+        previewState = 'ready';
+      }
+    } catch (error) {
+      if (sequence !== previewSequence || controller.signal.aborted || (error as Error)?.name === 'AbortError') {
+        return;
+      }
+      void onPreviewCleared?.(sourceAssetId);
+      previewState = 'error';
+      previewError =
+        handleError(error, $t('fuji_develop_preview_error'), { notify: false }) ?? $t('fuji_develop_preview_error');
+    } finally {
+      if (sequence === previewSequence) {
+        previewAbort = undefined;
+      }
+    }
+  };
+
+  const queueDraftPreview = (parameters = createFujiDevelopParameters(profileSlug, settings)) => {
+    if (!sourceAsset || !canEdit || isLoading || isApplying || loadError) {
+      return;
+    }
+    if (!isFujiDevelopParameters(parameters)) {
+      void onPreviewCleared?.(sourceAsset.id);
+      previewState = 'error';
+      previewError = $t('fuji_develop_invalid_settings');
+      return;
+    }
+
+    const signature = fujiDevelopSignature(parameters);
+    if (signature === initialDraftSignature) {
+      clearTransientPreview();
+      return;
+    }
+
+    cancelPreviewRequest();
+    const sequence = ++previewSequence;
+    const sourceAssetId = sourceAsset.id;
+    const mergedEdits = mergeFujiDevelopEdit(storedEdits, parameters);
+    previewState = 'waiting';
+    previewError = '';
+    previewTimer = setTimeout(() => {
+      void renderDraftPreview(parameters, mergedEdits, sourceAssetId, sequence);
+    }, 350);
+  };
 
   const saveParameters = async (parameters: FujiDevelopParameters) => {
     if (!asset || !sourceAsset || !canEdit || isApplying || isLoading || loadError) {
@@ -188,6 +336,10 @@
     }
 
     const sourceAssetId = sourceAsset.id;
+    cancelPreviewRequest();
+    cancelPreviewPreparation();
+    previewState = 'idle';
+    previewError = '';
     const sequence = ++applySequence;
     const mergedEdits = mergeFujiDevelopEdit(storedEdits, parameters);
     const requestedSignature = fujiDevelopSignature(parameters);
@@ -261,6 +413,7 @@
         editAssetId = response.assetId;
         storedEdits = completedEdits;
         savedSignature = requestedSignature;
+        initialDraftSignature = requestedSignature;
         hasUnpublishedEdit = false;
         renderState = 'ready';
         toastManager.primary($t('fuji_develop_success'));
@@ -290,22 +443,20 @@
 
   const applyDevelop = () => saveParameters(draftParameters);
 
-  const selectProfile = async (slug: FujiFilmSimulationSlug) => {
+  const selectProfile = (slug: FujiFilmSimulationSlug) => {
     profileSlug = slug;
     selectorOpen = false;
     const parameters = createFujiDevelopParameters(slug, settings);
-    if (savedSignature !== fujiDevelopSignature(parameters)) {
-      await saveParameters(parameters);
-    }
+    queueDraftPreview(parameters);
   };
 
-  const resetDevelop = async () => {
+  const resetDevelop = () => {
     const resetSettings = defaultFujiDevelopSettings();
     const resetProfile = getAsShotFujiProfileSlug(filmMode);
     settings = resetSettings;
     profileSlug = resetProfile;
     selectorOpen = false;
-    await saveParameters(createFujiDevelopParameters(resetProfile, resetSettings));
+    queueDraftPreview(createFujiDevelopParameters(resetProfile, resetSettings));
   };
 
   const setNullableSetting = (name: 'temperature' | 'tint', value: string) => {
@@ -315,7 +466,16 @@
       value === '' || !Number.isFinite(numericValue)
         ? null
         : Math.min(config.maximum, Math.max(config.minimum, numericValue));
+    queueDraftPreview();
   };
+
+  onDestroy(() => {
+    cancelPreviewRequest();
+    cancelPreviewPreparation();
+    if (sourceAsset) {
+      void onPreviewCleared?.(sourceAsset.id);
+    }
+  });
 </script>
 
 {#snippet simulationGraphic()}
@@ -432,6 +592,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.exposure.step}
             bind:value={settings.exposure}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
           <DetailPanelDevelopSlider
             id="fuji-contrast"
@@ -441,6 +602,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.contrast.step}
             bind:value={settings.contrast}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
           <DetailPanelDevelopSlider
             id="fuji-highlights"
@@ -450,6 +612,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.highlights.step}
             bind:value={settings.highlights}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
           <DetailPanelDevelopSlider
             id="fuji-shadows"
@@ -459,6 +622,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.shadows.step}
             bind:value={settings.shadows}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
           <DetailPanelDevelopSlider
             id="fuji-whites"
@@ -468,6 +632,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.whites.step}
             bind:value={settings.whites}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
           <DetailPanelDevelopSlider
             id="fuji-blacks"
@@ -477,6 +642,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.blacks.step}
             bind:value={settings.blacks}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
 
           <div class="my-2 border-t border-black/5 dark:border-white/5"></div>
@@ -492,7 +658,10 @@
               max={FUJI_DEVELOP_CONTROL_CONFIG.temperature.maximum}
               step={FUJI_DEVELOP_CONTROL_CONFIG.temperature.step}
               value={settings.temperature ?? 6500}
-              oninput={(event) => (settings.temperature = Number(event.currentTarget.value))}
+              oninput={(event) => {
+                settings.temperature = Number(event.currentTarget.value);
+                queueDraftPreview();
+              }}
               disabled={controlsDisabled}
               class="min-w-0 accent-primary"
             />
@@ -520,7 +689,10 @@
               max={FUJI_DEVELOP_CONTROL_CONFIG.tint.maximum}
               step={FUJI_DEVELOP_CONTROL_CONFIG.tint.step}
               value={settings.tint ?? 0}
-              oninput={(event) => (settings.tint = Number(event.currentTarget.value))}
+              oninput={(event) => {
+                settings.tint = Number(event.currentTarget.value);
+                queueDraftPreview();
+              }}
               disabled={controlsDisabled}
               class="min-w-0 accent-primary"
             />
@@ -548,6 +720,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.vibrance.step}
             bind:value={settings.vibrance}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
           <DetailPanelDevelopSlider
             id="fuji-saturation"
@@ -557,6 +730,7 @@
             step={FUJI_DEVELOP_CONTROL_CONFIG.saturation.step}
             bind:value={settings.saturation}
             disabled={controlsDisabled}
+            onValueChange={queueDraftPreview}
           />
 
           <button
@@ -565,6 +739,7 @@
             onclick={() => {
               settings.temperature = null;
               settings.tint = null;
+              queueDraftPreview();
             }}
             disabled={controlsDisabled || (settings.temperature === null && settings.tint === null)}
           >
@@ -583,6 +758,14 @@
         <p class="mt-2 text-xs text-red-600 dark:text-red-400">{applyError}</p>
       {:else if renderState === 'rendering'}
         <p class="mt-2 text-xs text-immich-fg/60 dark:text-immich-dark-fg/60">{$t('fuji_develop_rendering')}</p>
+      {:else if previewError}
+        <p class="mt-2 text-xs text-red-600 dark:text-red-400">{previewError}</p>
+      {:else if isPreviewing}
+        <p class="mt-2 text-xs text-immich-fg/60 dark:text-immich-dark-fg/60">
+          {$t('fuji_develop_preview_rendering')}
+        </p>
+      {:else if previewState === 'ready'}
+        <p class="mt-2 text-xs text-amber-700 dark:text-amber-300">{$t('fuji_develop_preview_ready')}</p>
       {:else if hasUnsavedChanges}
         <p class="mt-2 text-xs text-amber-700 dark:text-amber-300">{$t('fuji_develop_unsaved')}</p>
       {:else if renderState === 'ready'}
@@ -597,7 +780,7 @@
           disabled={isLoading || isApplying || Boolean(loadError) || !hasUnsavedChanges}
           data-testid="fuji-develop-apply"
         >
-          {isApplying ? $t('fuji_develop_rendering') : $t('fuji_develop_apply')}
+          {isApplying ? $t('fuji_develop_rendering') : $t('fuji_develop_render_full')}
         </button>
         <button
           type="button"

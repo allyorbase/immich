@@ -2004,6 +2004,8 @@ export class AssetRepository {
     return this.db
       .selectFrom('asset')
       .select([
+        'asset.ownerId',
+        'asset.checksum',
         'asset.type',
         'asset.livePhotoVideoId',
         'asset.originalPath',

@@ -1,0 +1,111 @@
+# syntax=docker/dockerfile:1
+
+# Production native build. The Rust toolchain image is a digest-pinned official
+# multi-architecture image; Cargo.lock is copied before source and every build
+# uses --locked.
+FROM docker.io/library/rust:1.88-slim-bookworm@sha256:38bc5a86d998772d4aec2348656ed21438d20fcdce2795b56ca434cf21430d89 AS native-builder
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+        g++ \
+        libopencv-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY native/Cargo.toml native/Cargo.lock ./native/
+COPY native/src ./native/src
+
+RUN cargo build --manifest-path native/Cargo.toml --release --locked
+
+# Both shared objects are compiled only from project-authored source. Link the
+# narrow component set actually used by each bridge instead of the whole
+# OpenCV SDK. Debian Bookworm's OpenCV version is part of the process contract.
+RUN test "$(pkg-config --modversion opencv4)" = "4.6.0" \
+    && mkdir -p /build/bridges \
+    && c++ -std=c++17 -O3 -fPIC -shared \
+        native/src/noise/opencv_bridge.cpp \
+        -o /build/bridges/libfuji_opencv_noise_bridge.so \
+        $(pkg-config --cflags opencv4) \
+        -lopencv_photo -lopencv_imgproc -lopencv_core \
+    && c++ -std=c++17 -O3 -fPIC -shared \
+        native/src/hdr/opencv_bridge.cpp \
+        -o /build/bridges/libfuji_opencv_hdr_bridge.so \
+        $(pkg-config --cflags opencv4) \
+        -lopencv_video -lopencv_imgproc -lopencv_core \
+    && strip --strip-unneeded \
+        /build/bridges/libfuji_opencv_noise_bridge.so \
+        /build/bridges/libfuji_opencv_hdr_bridge.so \
+    && sha256sum /build/bridges/libfuji_opencv_noise_bridge.so \
+        | cut -d ' ' -f 1 > /build/bridges/noise.sha256 \
+    && sha256sum /build/bridges/libfuji_opencv_hdr_bridge.so \
+        | cut -d ' ' -f 1 > /build/bridges/hdr.sha256 \
+    && pkg-config --modversion opencv4 > /build/bridges/opencv.version
+
+# RawPy is used only as the audited distribution for its LibRaw 0.21.2 native
+# bundle. It is never imported or executed by the production renderer. The two
+# hashes are PyPI's exact CPython 3.11 manylinux wheels for x86-64 and ARM64.
+FROM docker.io/library/python:3.11-slim-bookworm@sha256:e2d3af735aff6eeee600b1933bedd99da6645fedf572cc12ef4cc1331f2ceebe AS rawpy-bundle
+
+RUN printf '%s\n' \
+        'rawpy==0.21.0 --hash=sha256:d0946278700dde363787bb8121ad29d5b7719c9d6ce0e2440bd48e4144ec072c --hash=sha256:b9701ee95a93a2f9f7518cfbe038fce025e80ca0638604955091f71fc6180606' \
+        > /tmp/rawpy-requirements.txt \
+    && python -m pip install \
+        --disable-pip-version-check \
+        --no-cache-dir \
+        --no-deps \
+        --only-binary=:all: \
+        --require-hashes \
+        --requirement /tmp/rawpy-requirements.txt \
+    && test -d /usr/local/lib/python3.11/site-packages/rawpy.libs \
+    && test -f /usr/local/lib/python3.11/site-packages/rawpy-0.21.0.dist-info/METADATA
+
+FROM docker.io/library/debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS native-runtime
+
+ENV OMP_NUM_THREADS=1 \
+    FUJI_RENDERER_CACHE_ROOT=/cache \
+    FUJI_RENDERER_OPENCV_NOISE_BRIDGE=/opt/fuji-renderer/bridges/libfuji_opencv_noise_bridge.so \
+    FUJI_RENDERER_OPENCV_HDR_BRIDGE=/opt/fuji-renderer/bridges/libfuji_opencv_hdr_bridge.so
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+        curl \
+        libopencv-core406 \
+        libopencv-imgproc406 \
+        libopencv-photo406 \
+        libopencv-video406 \
+        libturbojpeg0 \
+        libwebp7 \
+        tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /cache /opt/fuji-renderer/bridges \
+    && chown 1000:1000 /cache \
+    && chmod 0770 /cache
+
+COPY --from=rawpy-bundle \
+    /usr/local/lib/python3.11/site-packages/rawpy.libs \
+    /usr/local/lib/python3.11/site-packages/rawpy.libs
+COPY --from=rawpy-bundle \
+    /usr/local/lib/python3.11/site-packages/rawpy-0.21.0.dist-info \
+    /usr/local/lib/python3.11/site-packages/rawpy-0.21.0.dist-info
+# Keep the immutable, hash-validated wheel bundle at its required path while
+# making its uniquely named sibling dependencies visible to the ELF loader.
+# This also makes a plain production `ldd` a valid missing-library gate.
+RUN printf '%s\n' \
+        '/usr/local/lib/python3.11/site-packages/rawpy.libs' \
+        > /etc/ld.so.conf.d/fuji-rawpy.conf \
+    && ldconfig
+COPY --from=native-builder \
+    /build/native/target/release/fuji-renderer-native \
+    /usr/local/bin/fuji-renderer-native
+COPY --from=native-builder /build/bridges /opt/fuji-renderer/bridges
+
+EXPOSE 8000
+
+# Bridge digests are architecture/build specific. Read the values produced in
+# the reviewed build stage, then let each native loader hash its file again.
+ENTRYPOINT ["tini", "--", "/bin/sh", "-eu", "-c"]
+CMD ["export FUJI_RENDERER_OPENCV_NOISE_BRIDGE_SHA256=\"$(cat /opt/fuji-renderer/bridges/noise.sha256)\"; export FUJI_RENDERER_OPENCV_HDR_BRIDGE_SHA256=\"$(cat /opt/fuji-renderer/bridges/hdr.sha256)\"; export FUJI_RENDERER_OPENCV_VERSION=\"$(cat /opt/fuji-renderer/bridges/opencv.version)\"; exec /usr/local/bin/fuji-renderer-native serve"]
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8000/ping"]

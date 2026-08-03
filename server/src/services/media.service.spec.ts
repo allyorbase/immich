@@ -1501,6 +1501,7 @@ describe(MediaService.name, () => {
           inputPath: asset.originalPath,
           profileSlug: FujiProfileSlug.NostalgicNeg,
           renderRevision: revision,
+          renderScale: 1,
           settings: expect.objectContaining({ highlights: -30, temperature: 5600 }),
           spatialEdits: [{ action: AssetEditAction.Rotate, parameters: { angle: 90 } }],
           outputs: {
@@ -1613,6 +1614,7 @@ describe(MediaService.name, () => {
           inputPath: sourceAsset.originalPath,
           profileSlug: FujiProfileSlug.NostalgicNeg,
           renderRevision: revision,
+          renderScale: 1,
           spatialEdits: [{ action: AssetEditAction.Rotate, parameters: { angle: 90 } }],
           outputs: {
             fullSizePath: expect.stringContaining(editAssetId),

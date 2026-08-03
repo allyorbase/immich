@@ -1,5 +1,7 @@
 __pycache__/
 .pytest_cache/
 *.py[cod]
+native/target/
+native/*.request.json
 profiles/
 tests/

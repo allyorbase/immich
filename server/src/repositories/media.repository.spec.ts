@@ -1,16 +1,15 @@
 import sharp from 'sharp';
 import { AssetFace } from 'src/database';
-import {
-  AssetEditAction,
-  FujiDevelopProcessModel,
-  FujiProfileSlug,
-  MirrorAxis,
-} from 'src/dtos/editing.dto';
+import { AssetEditAction, FujiDevelopProcessModel, FujiProfileSlug, MirrorAxis } from 'src/dtos/editing.dto';
 import { AssetOcrResponseDto } from 'src/dtos/ocr.dto';
 import { ImageFormat, SourceType } from 'src/enum';
 import { LoggingRepository } from 'src/repositories/logging.repository';
 import { BoundingBox } from 'src/repositories/machine-learning.repository';
 import {
+  FujiPrepareRequest,
+  FujiPreviewHeader,
+  FujiPreviewQueueFullError,
+  FujiPreviewRequest,
   FujiRenderRequest,
   FujiRenderSupersededError,
   MediaRepository,
@@ -83,6 +82,7 @@ describe(MediaRepository.name, () => {
       inputPath: '/data/library/DXT00001.RAF',
       profileSlug: FujiProfileSlug.NostalgicNeg,
       renderRevision: 'a'.repeat(64),
+      renderScale: 1,
       settings: {
         exposure: 0,
         contrast: 0,
@@ -106,6 +106,35 @@ describe(MediaRepository.name, () => {
         thumbnail: { format: ImageFormat.Webp, quality: 80, progressive: false, size: 250 },
       },
     };
+
+    const previewRequest: FujiPreviewRequest = {
+      requestId: '01234567-89ab-4cde-8fab-0123456789ab',
+      sourceId: '11234567-89ab-4cde-8fab-0123456789ab',
+      inputPath: '/data/library/DXT00001.RAF',
+      sourceChecksum: 'b'.repeat(40),
+      recipeRevision: 'c'.repeat(64),
+      profileSlug: FujiProfileSlug.NostalgicNeg,
+      renderScale: 0.1875,
+      settings: request.settings,
+      spatialEdits: [],
+      image: { format: ImageFormat.Jpeg, quality: 85, size: 1440 },
+    };
+
+    const prepareRequest: FujiPrepareRequest = {
+      sourceId: previewRequest.sourceId,
+      inputPath: previewRequest.inputPath,
+      sourceChecksum: previewRequest.sourceChecksum,
+      maxLongEdge: 1449,
+    };
+
+    const previewHeaders = (overrides: Record<string, string> = {}) => ({
+      'content-type': 'image/jpeg',
+      [FujiPreviewHeader.RequestId]: previewRequest.requestId,
+      [FujiPreviewHeader.RecipeRevision]: previewRequest.recipeRevision,
+      [FujiPreviewHeader.Width]: '960',
+      [FujiPreviewHeader.Height]: '1440',
+      ...overrides,
+    });
 
     it('posts the strict JSON path contract to a base URL without a trailing slash', async () => {
       process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
@@ -131,9 +160,7 @@ describe(MediaRepository.name, () => {
           multiRawFusionEnabled: false,
         },
       };
-      const fetchMock = vi.fn().mockResolvedValue(
-        new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }),
-      );
+      const fetchMock = vi.fn().mockResolvedValue(Response.json(body));
       vi.stubGlobal('fetch', fetchMock);
 
       try {
@@ -163,13 +190,139 @@ describe(MediaRepository.name, () => {
       }
     });
 
+    it('prepares and strictly validates the exact interactive source geometry', async () => {
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+      const body = {
+        cacheKey: 'd'.repeat(64),
+        state: 'ready',
+        cameraModel: 'X-T5',
+        width: 1449,
+        height: 966,
+        cacheHit: false,
+        elapsedMs: 123,
+      };
+      const fetchMock = vi.fn().mockResolvedValue(Response.json(body));
+      vi.stubGlobal('fetch', fetchMock);
+
+      try {
+        await expect(sut.prepareFujiPreview(prepareRequest)).resolves.toEqual(body);
+        expect(fetchMock).toHaveBeenCalledWith(
+          new URL('http://fuji-renderer:8000/prepare'),
+          expect.objectContaining({ method: 'POST', body: JSON.stringify(prepareRequest) }),
+        );
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('rejects malformed interactive preparation identity', async () => {
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          Response.json({
+            cacheKey: 'not-a-cache-key',
+            state: 'ready',
+            cameraModel: 'X-T5',
+            width: 1449,
+            height: 966,
+            cacheHit: false,
+            elapsedMs: 123,
+          }),
+        ),
+      );
+
+      try {
+        await expect(sut.prepareFujiPreview(prepareRequest)).rejects.toThrow();
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('returns a strictly validated bounded JPEG preview', async () => {
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+      const jpeg = Buffer.from([0xff, 0xd8, 0x00, 0xff, 0xd9]);
+      const fetchMock = vi.fn().mockResolvedValue(new Response(jpeg, { status: 200, headers: previewHeaders() }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      try {
+        await expect(sut.renderFujiPreview(previewRequest)).resolves.toEqual({
+          data: jpeg,
+          requestId: previewRequest.requestId,
+          recipeRevision: previewRequest.recipeRevision,
+          width: 960,
+          height: 1440,
+        });
+        expect(fetchMock).toHaveBeenCalledWith(
+          new URL('http://fuji-renderer:8000/preview'),
+          expect.objectContaining({ method: 'POST', body: JSON.stringify(previewRequest) }),
+        );
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it.each([
+      { status: 409, errorType: FujiRenderSupersededError },
+      { status: 429, errorType: FujiPreviewQueueFullError },
+    ])('reports preview status $status distinctly', async ({ status, errorType }) => {
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status })));
+
+      try {
+        await expect(sut.renderFujiPreview(previewRequest)).rejects.toBeInstanceOf(errorType);
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it.each<{ name: string; headerOverrides: Record<string, string> }>([
+      {
+        name: 'wrong request identity',
+        headerOverrides: { [FujiPreviewHeader.RequestId]: '21234567-89ab-4cde-8fab-0123456789ab' },
+      },
+      { name: 'invalid dimensions', headerOverrides: { [FujiPreviewHeader.Width]: '1441' } },
+      {
+        name: 'oversized body declaration',
+        headerOverrides: { 'content-length': String(16 * 1024 * 1024 + 1) },
+      },
+    ])('rejects a preview with $name', async ({ headerOverrides }) => {
+      process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+      process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+      const jpeg = Buffer.from([0xff, 0xd8, 0x00, 0xff, 0xd9]);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(new Response(jpeg, { status: 200, headers: previewHeaders(headerOverrides) })),
+      );
+
+      try {
+        await expect(sut.renderFujiPreview(previewRequest)).rejects.toThrow();
+      } finally {
+        delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+        delete process.env.IMMICH_FUJI_RENDERER_URL;
+        vi.unstubAllGlobals();
+      }
+    });
+
     it('validates cleanup accounting from the renderer', async () => {
       delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
       process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
       const paths = [request.outputs.previewPath, request.outputs.thumbnailPath];
-      const fetchMock = vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ removedPaths: [paths[0]], missingPaths: [paths[1]] }), { status: 200 }),
-      );
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(Response.json({ removedPaths: [paths[0]], missingPaths: [paths[1]] }));
       vi.stubGlobal('fetch', fetchMock);
 
       try {

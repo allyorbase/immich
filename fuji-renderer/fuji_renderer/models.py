@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal, Union
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -80,6 +81,12 @@ class RenderImageSettings(StrictModel):
     thumbnail: DerivativeSettings
 
 
+class PreviewImageSettings(StrictModel):
+    format: Literal["jpeg"]
+    quality: int = Field(ge=1, le=100)
+    size: int = Field(ge=1, le=16_384)
+
+
 class RenderRequest(StrictModel):
     input_path: str = Field(alias="inputPath", min_length=1, max_length=4096)
     profile_slug: str = Field(alias="profileSlug", min_length=1, max_length=64)
@@ -116,11 +123,7 @@ class RenderRequest(StrictModel):
     def validate_spatial_edits(cls, value: list[SpatialEdit]) -> list[SpatialEdit]:
         counts: dict[str, int] = {}
         for edit in value:
-            key = (
-                f"mirror:{edit.parameters.axis}"
-                if edit.action == "mirror"
-                else edit.action
-            )
+            key = f"mirror:{edit.parameters.axis}" if edit.action == "mirror" else edit.action
             counts[key] = counts.get(key, 0) + 1
         duplicates = sorted(key for key, count in counts.items() if count > 1)
         if duplicates:
@@ -129,6 +132,48 @@ class RenderRequest(StrictModel):
         if crop_index not in (None, 0):
             raise ValueError("crop must be the first spatial edit")
         return value
+
+
+class PreviewRequest(StrictModel):
+    """A transient, non-publishing RAW preview request."""
+
+    request_id: UUID = Field(alias="requestId")
+    source_id: UUID = Field(alias="sourceId")
+    input_path: str = Field(alias="inputPath", min_length=1, max_length=4096)
+    source_checksum: str = Field(
+        alias="sourceChecksum",
+        pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+    )
+    recipe_revision: str = Field(
+        alias="recipeRevision",
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    profile_slug: str = Field(alias="profileSlug", min_length=1, max_length=64)
+    settings: DevelopSettingsRequest
+    render_scale: float = Field(
+        alias="renderScale",
+        default=0.1875,
+        gt=0.0,
+        le=0.5,
+        strict=True,
+        allow_inf_nan=False,
+    )
+    spatial_edits: list[SpatialEdit] = Field(
+        alias="spatialEdits",
+        default_factory=list,
+        max_length=4,
+    )
+    image: PreviewImageSettings
+
+    @field_validator("profile_slug")
+    @classmethod
+    def validate_profile_slug(cls, value: str) -> str:
+        return RenderRequest.validate_profile_slug(value)
+
+    @field_validator("spatial_edits")
+    @classmethod
+    def validate_spatial_edits(cls, value: list[SpatialEdit]) -> list[SpatialEdit]:
+        return RenderRequest.validate_spatial_edits(value)
 
 
 class OutputResult(StrictModel):

@@ -15,6 +15,7 @@ mod models;
 pub mod noise;
 mod path_policy;
 pub mod pipeline;
+mod preview_cache;
 pub mod profiles;
 pub mod raf;
 pub mod raw;

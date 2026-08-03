@@ -5,6 +5,8 @@ import { Mocked, vitest } from 'vitest';
 export const newMediaRepositoryMock = (): Mocked<RepositoryInterface<MediaRepository>> => {
   return {
     renderFujiRaw: vitest.fn(),
+    prepareFujiPreview: vitest.fn(),
+    renderFujiPreview: vitest.fn(),
     cleanupFujiRenderedFiles: vitest.fn().mockResolvedValue(undefined),
     generateThumbnail: vitest.fn().mockImplementation(() => Promise.resolve()),
     writeExif: vitest.fn().mockImplementation(() => Promise.resolve()),

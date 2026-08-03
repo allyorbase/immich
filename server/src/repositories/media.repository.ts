@@ -80,6 +80,7 @@ export type FujiRenderRequest = {
   inputPath: string;
   profileSlug: FujiProfileSlug;
   renderRevision: string;
+  renderScale: number;
   settings: FujiRenderSettings;
   spatialEdits: SpatialAssetEdit[];
   outputs: {
@@ -92,6 +93,54 @@ export type FujiRenderRequest = {
     thumbnail: FujiRenderOutputOptions;
   };
 };
+
+export type FujiPreviewRequest = {
+  requestId: string;
+  sourceId: string;
+  inputPath: string;
+  sourceChecksum: string;
+  recipeRevision: string;
+  profileSlug: FujiProfileSlug;
+  renderScale: number;
+  settings: FujiRenderSettings;
+  spatialEdits: SpatialAssetEdit[];
+  image: {
+    format: ImageFormat.Jpeg;
+    quality: number;
+    size: number;
+  };
+};
+
+export type FujiPrepareRequest = {
+  sourceId: string;
+  inputPath: string;
+  sourceChecksum: string;
+  maxLongEdge: number;
+};
+
+export type FujiPrepareResponse = ImageDimensions & {
+  cacheKey: string;
+  state: 'ready';
+  cameraModel: 'X-T5' | 'X100VI';
+  cacheHit: boolean;
+  elapsedMs: number;
+};
+
+export type FujiPreviewResponse = ImageDimensions & {
+  data: Buffer;
+  requestId: string;
+  recipeRevision: string;
+};
+
+export const FujiPreviewHeader = {
+  RequestId: 'x-fuji-request-id',
+  RecipeRevision: 'x-fuji-recipe-revision',
+  Width: 'x-fuji-image-width',
+  Height: 'x-fuji-image-height',
+} as const;
+
+const FUJI_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+const LOWER_HEX_64 = /^[0-9a-f]{64}$/;
 
 type FujiRenderedFile = ImageDimensions & { path: string };
 
@@ -109,7 +158,7 @@ export type FujiRenderResponse = ImageDimensions & {
   renderSummary: {
     processModel: FujiDevelopProcessModel;
     cameraModel: 'X-T5' | 'X100VI';
-    fullResolutionDemosaic: true;
+    fullResolutionDemosaic: boolean;
     rawHighlightHeadroomEffective: boolean;
     multiRawFusionEnabled: boolean;
   };
@@ -124,19 +173,81 @@ export class FujiRenderSupersededError extends Error {
   }
 }
 
+export class FujiPreviewQueueFullError extends Error {
+  constructor() {
+    super('Fuji preview render queue is full');
+    this.name = FujiPreviewQueueFullError.name;
+  }
+}
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const isRenderedFile = (value: unknown, expectedPath: string): value is FujiRenderedFile =>
   isObject(value) &&
   value.path === expectedPath &&
-  Number.isInteger(value.width) &&
+  Number.isSafeInteger(value.width) &&
   Number(value.width) > 0 &&
-  Number.isInteger(value.height) &&
+  Number.isSafeInteger(value.height) &&
   Number(value.height) > 0;
 
+const parsePreviewDimension = (value: string | null, name: string, maximum: number) => {
+  if (!value || !/^[1-9][0-9]*$/.test(value)) {
+    throw new Error(`Fuji preview response has an invalid ${name} header`);
+  }
+
+  const dimension = Number(value);
+  if (!Number.isSafeInteger(dimension) || dimension > maximum) {
+    throw new Error(`Fuji preview response has an invalid ${name} header`);
+  }
+  return dimension;
+};
+
+const readBoundedResponse = async (response: Response, maximumBytes: number): Promise<Buffer> => {
+  const contentLength = response.headers.get('content-length');
+  let declaredLength: number | undefined;
+  if (contentLength !== null) {
+    if (!/^(?:0|[1-9][0-9]*)$/.test(contentLength)) {
+      throw new Error('Fuji preview response has an invalid content-length header');
+    }
+    declaredLength = Number(contentLength);
+    if (!Number.isSafeInteger(declaredLength) || declaredLength > maximumBytes) {
+      throw new Error('Fuji preview response exceeds the size limit');
+    }
+  }
+
+  if (!response.body) {
+    throw new Error('Fuji preview response has no body');
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      total += value.byteLength;
+      if (total > maximumBytes) {
+        await reader.cancel();
+        throw new Error('Fuji preview response exceeds the size limit');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (declaredLength !== undefined && total !== declaredLength) {
+    throw new Error('Fuji preview response content-length does not match its body');
+  }
+  return Buffer.concat(chunks, total);
+};
+
 export const getFujiRendererTimeout = () => {
-  const configured = Number.parseInt(process.env.IMMICH_FUJI_RENDERER_TIMEOUT_MS ?? '', 10);
+  const configured = Number(process.env.IMMICH_FUJI_RENDERER_TIMEOUT_MS ?? '');
   return Number.isSafeInteger(configured) && configured > 0 ? configured : 30 * 60 * 1000;
 };
 
@@ -170,6 +281,10 @@ export class MediaRepository {
   async renderFujiRaw(request: FujiRenderRequest): Promise<FujiRenderResponse> {
     const baseUrl = getFujiRendererBaseUrl();
 
+    if (!Number.isFinite(request.renderScale) || request.renderScale <= 0 || request.renderScale > 1) {
+      throw new Error('Fuji render scale must be greater than zero and at most one');
+    }
+
     const endpoint = new URL('render', baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
     const response = await fetch(endpoint, {
       method: 'POST',
@@ -183,13 +298,13 @@ export class MediaRepository {
     }
 
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
-      throw new Error(
-        `Fuji renderer request failed with status ${response.status}${detail ? `: ${detail}` : ''}`,
-      );
+      const responseText = await response.text();
+      const detail = responseText.slice(0, 500);
+      throw new Error(`Fuji renderer request failed with status ${response.status}${detail ? `: ${detail}` : ''}`);
     }
 
     const result: unknown = await response.json();
+    const expectedFullResolutionDemosaic = request.renderScale > 0.5;
     if (
       !isObject(result) ||
       result.outputPath !== request.outputs.fullSizePath ||
@@ -198,9 +313,9 @@ export class MediaRepository {
       result.rendererVersion !== FujiDevelopProcessModel.LightroomPv2012IndependentV6 ||
       typeof result.rendererRelease !== 'string' ||
       result.rendererRelease.trim().length === 0 ||
-      !Number.isInteger(result.width) ||
+      !Number.isSafeInteger(result.width) ||
       Number(result.width) <= 0 ||
-      !Number.isInteger(result.height) ||
+      !Number.isSafeInteger(result.height) ||
       Number(result.height) <= 0 ||
       !isObject(result.outputs) ||
       !isRenderedFile(result.outputs.fullSize, request.outputs.fullSizePath) ||
@@ -210,9 +325,9 @@ export class MediaRepository {
       !isRenderedFile(result.outputs.thumbnail, request.outputs.thumbnailPath) ||
       !isObject(result.renderSummary) ||
       result.renderSummary.processModel !== FujiDevelopProcessModel.LightroomPv2012IndependentV6 ||
-      (typeof result.renderSummary.cameraModel !== 'string' ||
-        !supportedFujiCameraModels.has(result.renderSummary.cameraModel)) ||
-      result.renderSummary.fullResolutionDemosaic !== true ||
+      typeof result.renderSummary.cameraModel !== 'string' ||
+      !supportedFujiCameraModels.has(result.renderSummary.cameraModel) ||
+      result.renderSummary.fullResolutionDemosaic !== expectedFullResolutionDemosaic ||
       typeof result.renderSummary.rawHighlightHeadroomEffective !== 'boolean' ||
       typeof result.renderSummary.multiRawFusionEnabled !== 'boolean'
     ) {
@@ -220,6 +335,101 @@ export class MediaRepository {
     }
 
     return result as unknown as FujiRenderResponse;
+  }
+
+  async prepareFujiPreview(request: FujiPrepareRequest, cancellation?: AbortSignal): Promise<FujiPrepareResponse> {
+    const baseUrl = getFujiRendererBaseUrl();
+    if (!Number.isSafeInteger(request.maxLongEdge) || request.maxLongEdge <= 0 || request.maxLongEdge > 16_384) {
+      throw new Error('Fuji preview cache long edge must be an integer between 1 and 16384');
+    }
+    const endpoint = new URL('prepare', baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+      signal: cancellation
+        ? AbortSignal.any([cancellation, AbortSignal.timeout(getFujiRendererTimeout())])
+        : AbortSignal.timeout(getFujiRendererTimeout()),
+    });
+
+    if (response.status === 409) {
+      throw new FujiRenderSupersededError();
+    }
+    if (response.status === 429) {
+      throw new FujiPreviewQueueFullError();
+    }
+    if (!response.ok) {
+      const responseText = await response.text();
+      const detail = responseText.slice(0, 500);
+      throw new Error(`Fuji preview preparation failed with status ${response.status}${detail ? `: ${detail}` : ''}`);
+    }
+
+    const result: unknown = await response.json();
+    if (
+      !isObject(result) ||
+      typeof result.cacheKey !== 'string' ||
+      !LOWER_HEX_64.test(result.cacheKey) ||
+      result.state !== 'ready' ||
+      typeof result.cameraModel !== 'string' ||
+      !supportedFujiCameraModels.has(result.cameraModel) ||
+      !Number.isSafeInteger(result.width) ||
+      Number(result.width) <= 0 ||
+      Number(result.width) > request.maxLongEdge ||
+      !Number.isSafeInteger(result.height) ||
+      Number(result.height) <= 0 ||
+      Number(result.height) > request.maxLongEdge ||
+      typeof result.cacheHit !== 'boolean' ||
+      !Number.isSafeInteger(result.elapsedMs) ||
+      Number(result.elapsedMs) < 0
+    ) {
+      throw new Error('Fuji preview preparation returned an invalid response');
+    }
+    return result as unknown as FujiPrepareResponse;
+  }
+
+  async renderFujiPreview(request: FujiPreviewRequest, cancellation?: AbortSignal): Promise<FujiPreviewResponse> {
+    const baseUrl = getFujiRendererBaseUrl();
+    if (!Number.isFinite(request.renderScale) || request.renderScale <= 0 || request.renderScale > 0.5) {
+      throw new Error('Fuji preview render scale must be greater than zero and at most one half');
+    }
+    const endpoint = new URL('preview', baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+      signal: cancellation
+        ? AbortSignal.any([cancellation, AbortSignal.timeout(getFujiRendererTimeout())])
+        : AbortSignal.timeout(getFujiRendererTimeout()),
+    });
+
+    if (response.status === 409) {
+      throw new FujiRenderSupersededError();
+    }
+    if (response.status === 429) {
+      throw new FujiPreviewQueueFullError();
+    }
+    if (!response.ok) {
+      const responseText = await response.text();
+      const detail = responseText.slice(0, 500);
+      throw new Error(`Fuji preview request failed with status ${response.status}${detail ? `: ${detail}` : ''}`);
+    }
+
+    if (response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'image/jpeg') {
+      throw new Error('Fuji preview response is not a JPEG');
+    }
+    const requestId = response.headers.get(FujiPreviewHeader.RequestId);
+    const recipeRevision = response.headers.get(FujiPreviewHeader.RecipeRevision);
+    if (requestId !== request.requestId || recipeRevision !== request.recipeRevision) {
+      throw new Error('Fuji preview response does not match the request');
+    }
+    const width = parsePreviewDimension(response.headers.get(FujiPreviewHeader.Width), 'width', request.image.size);
+    const height = parsePreviewDimension(response.headers.get(FujiPreviewHeader.Height), 'height', request.image.size);
+    const data = await readBoundedResponse(response, FUJI_PREVIEW_MAX_BYTES);
+    if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8 || data.at(-2) !== 0xff || data.at(-1) !== 0xd9) {
+      throw new Error('Fuji preview response has invalid JPEG framing');
+    }
+
+    return { data, requestId, recipeRevision, width, height };
   }
 
   async cleanupFujiRenderedFiles(paths: string[]): Promise<void> {
@@ -242,19 +452,18 @@ export class MediaRepository {
     });
 
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
-      throw new Error(
-        `Fuji renderer cleanup failed with status ${response.status}${detail ? `: ${detail}` : ''}`,
-      );
+      const responseText = await response.text();
+      const detail = responseText.slice(0, 500);
+      throw new Error(`Fuji renderer cleanup failed with status ${response.status}${detail ? `: ${detail}` : ''}`);
     }
 
     const result: unknown = await response.json();
     if (
       !isObject(result) ||
       !Array.isArray(result.removedPaths) ||
-      !result.removedPaths.every((path) => typeof path === 'string') ||
+      result.removedPaths.some((path) => typeof path !== 'string') ||
       !Array.isArray(result.missingPaths) ||
-      !result.missingPaths.every((path) => typeof path === 'string')
+      result.missingPaths.some((path) => typeof path !== 'string')
     ) {
       throw new Error('Fuji renderer returned an invalid cleanup response');
     }

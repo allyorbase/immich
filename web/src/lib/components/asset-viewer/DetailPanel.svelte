@@ -15,7 +15,11 @@
   import { getAssetMediaUrl } from '$lib/utils';
   import { delay, getDimensions } from '$lib/utils/asset-utils';
   import { getByteUnitString } from '$lib/utils/byte-units';
-  import { findFujiDevelopSourceAsset, type FujiDevelopedAsset } from '$lib/utils/fuji-develop';
+  import {
+    findFujiDevelopSourceAsset,
+    type FujiDevelopedAsset,
+    type FujiDevelopPreview,
+  } from '$lib/utils/fuji-develop';
   import { handleError } from '$lib/utils/handle-error';
   import { getParentPath } from '$lib/utils/tree-utils';
   import {
@@ -43,9 +47,18 @@
     stack?: StackResponseDto | null;
     currentAlbum?: AlbumResponseDto | null;
     onFujiDeveloped?: (result: FujiDevelopedAsset) => Promise<void> | void;
+    onFujiPreviewed?: (result: FujiDevelopPreview) => Promise<void> | void;
+    onFujiPreviewCleared?: (sourceAssetId: string) => Promise<void> | void;
   }
 
-  let { asset, stack = null, currentAlbum = null, onFujiDeveloped }: Props = $props();
+  let {
+    asset,
+    stack = null,
+    currentAlbum = null,
+    onFujiDeveloped,
+    onFujiPreviewed,
+    onFujiPreviewCleared,
+  }: Props = $props();
 
   let isOwner = $derived(authManager.authenticated && authManager.user.id === asset.ownerId);
   let latlng = $derived(
@@ -288,6 +301,8 @@
           {isOwner}
           developEnabled={featureFlagsManager.value.fujiRawDevelop}
           onDeveloped={onFujiDeveloped}
+          onPreviewed={onFujiPreviewed}
+          onPreviewCleared={onFujiPreviewCleared}
         />
       {/if}
 

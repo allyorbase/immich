@@ -640,6 +640,8 @@ where
 
 -- AssetRepository.getForEdit
 select
+  "asset"."ownerId",
+  "asset"."checksum",
   "asset"."type",
   "asset"."livePhotoVideoId",
   "asset"."originalPath",

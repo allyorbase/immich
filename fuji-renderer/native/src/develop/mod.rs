@@ -9,6 +9,8 @@ mod tone_tables;
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use tone_tables::*;
 
 const DISTRIBUTION_EPSILON: f64 = 1.0 / 4096.0;
@@ -104,7 +106,8 @@ impl DevelopSettings {
 /// The renderer cache computes this descriptor once. Passing it into every
 /// tile keeps positive Exposure and positive Whites exact without an
 /// image-sized temporary allocation in a worker.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pv2012ImageStatistics {
     pub q0001_log2: f64,
     pub q001_log2: f64,

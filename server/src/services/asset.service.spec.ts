@@ -1,4 +1,4 @@
-import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, ServiceUnavailableException } from '@nestjs/common';
 import { DateTime } from 'luxon';
 import { AssetJobName, AssetStatsResponseDto } from 'src/dtos/asset.dto';
 import {
@@ -10,6 +10,7 @@ import {
 } from 'src/dtos/editing.dto';
 import { AssetFileType, AssetMetadataKey, AssetStatus, AssetType, AssetVisibility, JobName, JobStatus } from 'src/enum';
 import { AssetStats } from 'src/repositories/asset.repository';
+import { FujiPreviewQueueFullError, FujiRenderSupersededError } from 'src/repositories/media.repository';
 import { AssetService } from 'src/services/asset.service';
 import { getAssetEditRevision } from 'src/utils/editor';
 import { AssetFactory } from 'test/factories/asset.factory';
@@ -45,6 +46,40 @@ const fujiDevelopParameters: FujiDevelopParameters = {
   tint: null,
   vibrance: 0,
   saturation: 0,
+};
+
+const enableFujiRendererForTest = () => {
+  process.env.IMMICH_FUJI_RENDERER_ENABLED = 'true';
+  process.env.IMMICH_FUJI_RENDERER_URL = 'http://fuji-renderer:8000';
+};
+
+const disableFujiRendererForTest = () => {
+  delete process.env.IMMICH_FUJI_RENDERER_ENABLED;
+  delete process.env.IMMICH_FUJI_RENDERER_URL;
+};
+
+const arrangeFujiPreviewSource = (mocks: ServiceMocks) => {
+  const asset = AssetFactory.from({ checksum: Buffer.alloc(20, 1), originalFileName: 'DXT00001.RAF' })
+    .exif({ make: 'FUJIFILM', model: 'X-T5', exifImageWidth: 7728, exifImageHeight: 5152 })
+    .build();
+  mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+  mocks.asset.getById.mockResolvedValue(asset as never);
+  mocks.asset.getForEdit.mockResolvedValue({
+    ownerId: asset.ownerId,
+    checksum: asset.checksum,
+    type: asset.type,
+    livePhotoVideoId: asset.livePhotoVideoId,
+    originalPath: asset.originalPath,
+    originalFileName: asset.originalFileName,
+    isOffline: false,
+    exifImageWidth: asset.exifInfo.exifImageWidth,
+    exifImageHeight: asset.exifInfo.exifImageHeight,
+    orientation: asset.exifInfo.orientation,
+    projectionType: asset.exifInfo.projectionType,
+    make: asset.exifInfo.make,
+    model: asset.exifInfo.model,
+  });
+  return asset;
 };
 
 describe(AssetService.name, () => {
@@ -807,6 +842,8 @@ describe(AssetService.name, () => {
         mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
         mocks.asset.getById.mockResolvedValue(asset as never);
         mocks.asset.getForEdit.mockResolvedValue({
+          ownerId: asset.ownerId,
+          checksum: asset.checksum,
           type: asset.type,
           livePhotoVideoId: asset.livePhotoVideoId,
           originalPath: asset.originalPath,
@@ -847,6 +884,8 @@ describe(AssetService.name, () => {
         mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
         mocks.asset.getById.mockResolvedValue(asset as never);
         mocks.asset.getForEdit.mockResolvedValue({
+          ownerId: asset.ownerId,
+          checksum: asset.checksum,
           type: asset.type,
           livePhotoVideoId: asset.livePhotoVideoId,
           originalPath: asset.originalPath,
@@ -929,6 +968,8 @@ describe(AssetService.name, () => {
       mocks.asset.getForEdit.mockImplementation((id) => {
         const candidate = id === source.id ? source : viewedJpeg;
         return Promise.resolve({
+          ownerId: candidate.ownerId,
+          checksum: candidate.checksum,
           type: candidate.type,
           livePhotoVideoId: candidate.livePhotoVideoId,
           originalPath: candidate.originalPath,
@@ -1007,6 +1048,8 @@ describe(AssetService.name, () => {
       mocks.asset.getForEdit.mockImplementation((id) => {
         const candidate = rawAssets.find((asset) => asset.id === id) ?? viewedJpeg;
         return Promise.resolve({
+          ownerId: candidate.ownerId,
+          checksum: candidate.checksum,
           type: candidate.type,
           livePhotoVideoId: candidate.livePhotoVideoId,
           originalPath: candidate.originalPath,
@@ -1073,6 +1116,8 @@ describe(AssetService.name, () => {
         updatedAt: new Date(),
       });
       mocks.asset.getForEdit.mockResolvedValue({
+        ownerId: source.ownerId,
+        checksum: source.checksum,
         type: source.type,
         livePhotoVideoId: source.livePhotoVideoId,
         originalPath: source.originalPath,
@@ -1132,6 +1177,8 @@ describe(AssetService.name, () => {
       const replacement = { id: newUuid(), action: AssetEditAction.Rotate, parameters: { angle: 90 } } as const;
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.asset.getForEdit.mockResolvedValue({
+        ownerId: asset.ownerId,
+        checksum: asset.checksum,
         type: asset.type,
         livePhotoVideoId: asset.livePhotoVideoId,
         originalPath: asset.originalPath,
@@ -1175,6 +1222,8 @@ describe(AssetService.name, () => {
         .build();
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
       mocks.asset.getForEdit.mockResolvedValue({
+        ownerId: asset.ownerId,
+        checksum: asset.checksum,
         type: asset.type,
         livePhotoVideoId: asset.livePhotoVideoId,
         originalPath: asset.originalPath,
@@ -1195,6 +1244,151 @@ describe(AssetService.name, () => {
         }),
       ).rejects.toBeInstanceOf(ServiceUnavailableException);
       expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('prepareFujiAsset', () => {
+    it('warms the exact display-scale source without publishing an asset', async () => {
+      const asset = arrangeFujiPreviewSource(mocks);
+      const prepared = {
+        cacheKey: 'b'.repeat(64),
+        state: 'ready' as const,
+        cameraModel: 'X-T5' as const,
+        width: 1449,
+        height: 966,
+        cacheHit: false,
+        elapsedMs: 123,
+      };
+      mocks.media.prepareFujiPreview.mockResolvedValue(prepared);
+      enableFujiRendererForTest();
+      const cancellation = new AbortController().signal;
+
+      try {
+        await expect(sut.prepareFujiAsset(authStub.admin, asset.id, cancellation)).resolves.toEqual(prepared);
+        expect(mocks.media.prepareFujiPreview).toHaveBeenCalledWith(
+          {
+            sourceId: asset.id,
+            inputPath: asset.originalPath,
+            sourceChecksum: asset.checksum.toString('hex'),
+            maxLongEdge: 1449,
+          },
+          cancellation,
+        );
+        expect(mocks.asset.requestFujiEdit).not.toHaveBeenCalled();
+        expect(mocks.asset.reserveFujiRenderOutputs).not.toHaveBeenCalled();
+        expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+        expect(mocks.job.queue).not.toHaveBeenCalled();
+        expect(mocks.event.emit).not.toHaveBeenCalled();
+      } finally {
+        disableFujiRendererForTest();
+      }
+    });
+  });
+
+  describe('previewFujiAsset', () => {
+    it('renders a stable non-publishing preview from the immutable RAW', async () => {
+      const asset = arrangeFujiPreviewSource(mocks);
+      const requestId = newUuid();
+      const recipeRevision = 'a'.repeat(64);
+      const jpeg = Buffer.from([0xff, 0xd8, 0x00, 0xff, 0xd9]);
+      const edits = [
+        { action: AssetEditAction.FujiDevelop, parameters: { ...fujiDevelopParameters, highlights: -30 } },
+        { action: AssetEditAction.Rotate, parameters: { angle: 90 } },
+      ] as const;
+      mocks.crypto.randomUUID.mockReturnValue(requestId);
+      mocks.crypto.hashSha256.mockReturnValue(Buffer.from(recipeRevision, 'hex'));
+      mocks.media.renderFujiPreview.mockResolvedValue({
+        data: jpeg,
+        requestId,
+        recipeRevision,
+        width: 960,
+        height: 1440,
+      });
+      enableFujiRendererForTest();
+      const cancellation = new AbortController().signal;
+
+      try {
+        await expect(
+          sut.previewFujiAsset(authStub.admin, asset.id, { edits: [...edits] }, cancellation),
+        ).resolves.toEqual({
+          data: jpeg,
+          requestId,
+          recipeRevision,
+          width: 960,
+          height: 1440,
+        });
+        expect(mocks.media.renderFujiPreview).toHaveBeenCalledWith(
+          {
+            requestId,
+            sourceId: asset.id,
+            inputPath: asset.originalPath,
+            sourceChecksum: asset.checksum.toString('hex'),
+            recipeRevision,
+            profileSlug: FujiProfileSlug.NostalgicNeg,
+            renderScale: 0.1875,
+            settings: {
+              exposure: 0,
+              contrast: 0,
+              highlights: -30,
+              shadows: 0,
+              whites: 0,
+              blacks: 0,
+              temperature: null,
+              tint: null,
+              vibrance: 0,
+              saturation: 0,
+            },
+            spatialEdits: [{ action: AssetEditAction.Rotate, parameters: { angle: 90 } }],
+            image: { format: 'jpeg', quality: 85, size: 1440 },
+          },
+          cancellation,
+        );
+        expect(mocks.asset.requestFujiEdit).not.toHaveBeenCalled();
+        expect(mocks.asset.reserveFujiRenderOutputs).not.toHaveBeenCalled();
+        expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
+        expect(mocks.job.queue).not.toHaveBeenCalled();
+        expect(mocks.event.emit).not.toHaveBeenCalled();
+      } finally {
+        disableFujiRendererForTest();
+      }
+    });
+
+    it('rejects a preview without Fuji development before contacting the renderer', async () => {
+      enableFujiRendererForTest();
+      const assetId = newUuid();
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([assetId]));
+      try {
+        await expect(
+          sut.previewFujiAsset(authStub.admin, assetId, {
+            edits: [{ action: AssetEditAction.Rotate, parameters: { angle: 90 } }],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mocks.media.renderFujiPreview).not.toHaveBeenCalled();
+      } finally {
+        disableFujiRendererForTest();
+      }
+    });
+
+    it.each([
+      { rendererError: new FujiRenderSupersededError(), errorType: ConflictException, status: 409 },
+      { rendererError: new FujiPreviewQueueFullError(), errorType: HttpException, status: 429 },
+    ])('maps sidecar preview scheduling failures to HTTP status', async ({ rendererError, errorType, status }) => {
+      const asset = arrangeFujiPreviewSource(mocks);
+      mocks.crypto.randomUUID.mockReturnValue(newUuid());
+      mocks.crypto.hashSha256.mockReturnValue(Buffer.alloc(32, 1));
+      mocks.media.renderFujiPreview.mockRejectedValue(rendererError);
+      enableFujiRendererForTest();
+
+      try {
+        const promise = sut.previewFujiAsset(authStub.admin, asset.id, {
+          edits: [{ action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters }],
+        });
+        const error = (await promise.catch((error: unknown) => error)) as HttpException;
+        expect(error).toBeInstanceOf(errorType);
+        expect(error.getStatus()).toBe(status);
+      } finally {
+        disableFujiRendererForTest();
+      }
     });
   });
 

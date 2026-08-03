@@ -1,5 +1,21 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Query,
+  Req,
+  Res,
+  StreamableFile,
+} from '@nestjs/common';
 import { ApiExcludeEndpoint, ApiTags } from '@nestjs/swagger';
+import type { Request, Response } from 'express';
 import { Endpoint, HistoryBuilder } from 'src/decorators';
 import { AssetResponseDto } from 'src/dtos/asset-response.dto';
 import {
@@ -22,8 +38,35 @@ import { AssetEditsCreateDto, AssetEditsResponseDto } from 'src/dtos/editing.dto
 import { AssetOcrResponseDto } from 'src/dtos/ocr.dto';
 import { ApiTag, Permission, RouteKey } from 'src/enum';
 import { Auth, Authenticated } from 'src/middleware/auth.guard';
+import {
+  FujiPreviewHeader,
+  type FujiPrepareResponse,
+  type FujiPreviewResponse,
+} from 'src/repositories/media.repository';
 import { AssetService } from 'src/services/asset.service';
 import { UUIDParamDto } from 'src/validation';
+
+const cancellationForRequest = (request: Request, response: Response) => {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const abortOnResponseClose = () => {
+    if (!response.writableEnded) {
+      abort();
+    }
+  };
+  request.once('aborted', abort);
+  response.once('close', abortOnResponseClose);
+  if ((request.destroyed && !request.complete) || response.destroyed) {
+    abort();
+  }
+  return {
+    signal: controller.signal,
+    release: () => {
+      request.off('aborted', abort);
+      response.off('close', abortOnResponseClose);
+    },
+  };
+};
 
 @ApiTags(ApiTag.Assets)
 @Controller(RouteKey.Asset)
@@ -240,6 +283,52 @@ export class AssetController {
   })
   getAssetEdits(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto): Promise<AssetEditsResponseDto> {
     return this.service.getAssetEdits(auth, id);
+  }
+
+  @Post(':id/edits/preview/prepare')
+  @ApiExcludeEndpoint()
+  @Authenticated({ permission: Permission.AssetEditCreate })
+  @HttpCode(HttpStatus.OK)
+  async prepareFujiAsset(
+    @Auth() auth: AuthDto,
+    @Param() { id }: UUIDParamDto,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<FujiPrepareResponse> {
+    const cancellation = cancellationForRequest(request, response);
+    try {
+      response.setHeader('Cache-Control', 'private, no-store, no-transform');
+      return await this.service.prepareFujiAsset(auth, id, cancellation.signal);
+    } finally {
+      cancellation.release();
+    }
+  }
+
+  @Post(':id/edits/preview')
+  @ApiExcludeEndpoint()
+  @Authenticated({ permission: Permission.AssetEditCreate })
+  @HttpCode(HttpStatus.OK)
+  async previewFujiAsset(
+    @Auth() auth: AuthDto,
+    @Param() { id }: UUIDParamDto,
+    @Body() dto: AssetEditsCreateDto,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<StreamableFile> {
+    const cancellation = cancellationForRequest(request, response);
+
+    let preview: FujiPreviewResponse;
+    try {
+      preview = await this.service.previewFujiAsset(auth, id, dto, cancellation.signal);
+    } finally {
+      cancellation.release();
+    }
+    response.setHeader('Cache-Control', 'private, no-store, no-transform');
+    response.setHeader(FujiPreviewHeader.RequestId, preview.requestId);
+    response.setHeader(FujiPreviewHeader.RecipeRevision, preview.recipeRevision);
+    response.setHeader(FujiPreviewHeader.Width, String(preview.width));
+    response.setHeader(FujiPreviewHeader.Height, String(preview.height));
+    return new StreamableFile(preview.data, { type: 'image/jpeg', length: preview.data.length });
   }
 
   @Put(':id/edits')

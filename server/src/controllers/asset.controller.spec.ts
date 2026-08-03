@@ -455,6 +455,95 @@ describe(AssetController.name, () => {
     });
   });
 
+  describe('POST /assets/:id/edits/preview/prepare', () => {
+    it('authenticates and prepares an uncached editor source', async () => {
+      const assetId = factory.uuid();
+      const prepared = {
+        cacheKey: 'b'.repeat(64),
+        state: 'ready' as const,
+        cameraModel: 'X-T5' as const,
+        width: 1449,
+        height: 966,
+        cacheHit: false,
+        elapsedMs: 123,
+      };
+      service.prepareFujiAsset.mockResolvedValue(prepared);
+
+      const response = await request(ctx.getHttpServer()).post(`/assets/${assetId}/edits/preview/prepare`);
+
+      expect(ctx.authenticate).toHaveBeenCalled();
+      expect(service.prepareFujiAsset).toHaveBeenCalledWith(undefined, assetId, expect.any(AbortSignal));
+      expect(response.status).toBe(200);
+      expect(response.headers['cache-control']).toBe('private, no-store, no-transform');
+      expect(response.body).toEqual(prepared);
+    });
+
+    it('requires a valid asset id', async () => {
+      const { status, body } = await request(ctx.getHttpServer()).post('/assets/123/edits/preview/prepare');
+
+      expect(status).toBe(400);
+      expect(body).toEqual(factory.responses.validationError([{ path: ['id'], message: 'Invalid UUID' }]));
+      expect(service.prepareFujiAsset).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /assets/:id/edits/preview', () => {
+    const edits = [
+      {
+        action: 'fuji_develop',
+        parameters: {
+          profileSlug: 'nostalgic-neg',
+          processModel: 'lightroom-pv2012-independent-v6',
+          exposure: 0,
+          contrast: 0,
+          highlights: 0,
+          shadows: 0,
+          whites: 0,
+          blacks: 0,
+          temperature: null,
+          tint: null,
+          vibrance: 0,
+          saturation: 0,
+        },
+      },
+    ];
+
+    it('is authenticated and streams an uncached JPEG with preview identity headers', async () => {
+      const assetId = factory.uuid();
+      const requestId = factory.uuid();
+      const recipeRevision = 'a'.repeat(64);
+      const jpeg = Buffer.from([0xff, 0xd8, 0x00, 0xff, 0xd9]);
+      service.previewFujiAsset.mockResolvedValue({
+        data: jpeg,
+        requestId,
+        recipeRevision,
+        width: 960,
+        height: 1440,
+      });
+
+      const response = await request(ctx.getHttpServer()).post(`/assets/${assetId}/edits/preview`).send({ edits });
+
+      expect(ctx.authenticate).toHaveBeenCalled();
+      expect(service.previewFujiAsset).toHaveBeenCalledWith(undefined, assetId, { edits }, expect.any(AbortSignal));
+      expect(response.status).toBe(200);
+      expect(response.headers['content-type']).toMatch(/^image\/jpeg/);
+      expect(response.headers['cache-control']).toBe('private, no-store, no-transform');
+      expect(response.headers['x-fuji-request-id']).toBe(requestId);
+      expect(response.headers['x-fuji-recipe-revision']).toBe(recipeRevision);
+      expect(response.headers['x-fuji-image-width']).toBe('960');
+      expect(response.headers['x-fuji-image-height']).toBe('1440');
+      expect(Buffer.from(response.body)).toEqual(jpeg);
+    });
+
+    it('requires a valid asset id', async () => {
+      const { status, body } = await request(ctx.getHttpServer()).post('/assets/123/edits/preview').send({ edits });
+
+      expect(status).toBe(400);
+      expect(body).toEqual(factory.responses.validationError([{ path: ['id'], message: 'Invalid UUID' }]));
+      expect(service.previewFujiAsset).not.toHaveBeenCalled();
+    });
+  });
+
   describe('DELETE /assets/:id/metadata/:key', () => {
     it('should be an authenticated route', async () => {
       await request(ctx.getHttpServer()).delete(`/assets/${factory.uuid()}/metadata/mobile-app`);

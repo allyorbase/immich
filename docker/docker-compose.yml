@@ -40,22 +40,24 @@ services:
     image: immich-fuji-renderer:local
     build:
       context: ../fuji-renderer
-      dockerfile: Dockerfile
+      dockerfile: Containerfile.native
     volumes:
       - ${UPLOAD_LOCATION}:/data:ro
       - ${UPLOAD_LOCATION}/thumbs:/data/thumbs
+      - ${FUJI_RENDERER_CACHE_LOCATION:-./fuji-renderer-cache}:/cache
       - ${FUJI_PROFILE_LOCATION:-./fuji-profiles}:/profiles:ro
       - /etc/localtime:/etc/localtime:ro
     environment:
       FUJI_RENDERER_INPUT_ROOTS: '${FUJI_RENDERER_INPUT_ROOTS:-/data}'
       FUJI_RENDERER_OUTPUT_ROOT: /data/thumbs
+      FUJI_RENDERER_CACHE_ROOT: /cache
       FUJI_RENDERER_PROFILE_ROOT: /profiles
       OMP_NUM_THREADS: '1'
     read_only: true
     tmpfs:
       - /tmp:size=2G
     healthcheck:
-      test: ['CMD', 'python', '-m', 'fuji_renderer.healthcheck']
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8000/ping']
       interval: 30s
       timeout: 10s
       start_period: 30s
