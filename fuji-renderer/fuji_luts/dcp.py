@@ -96,6 +96,10 @@ def _rgb_to_hsv(rgb: Any, np: Any) -> Tuple[Any, Any, Any]:
 
 def _hsv_to_rgb(hue: Any, saturation: Any, value: Any, np: Any) -> Any:
     hue = np.mod(hue, 6.0)
+    # A tiny negative hue can round to exactly 6.0 after modulo. Hue is
+    # cyclic, so map that upper endpoint back to sector zero. Otherwise none
+    # of the six sector masks writes the corresponding np.empty output pixel.
+    hue = np.where(hue >= 6.0, 0.0, hue)
     sector = np.floor(hue).astype(np.int64)
     fract = hue - sector
     low = value * (1.0 - saturation)

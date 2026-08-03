@@ -272,6 +272,7 @@ def stage_render(
     profile_root: Path,
     profile_slug: str,
     settings: Any,
+    render_scale: float = 1.0,
     spatial_edits: Sequence[Any],
     full_size_path: Path,
     preview_path: Path,
@@ -322,7 +323,8 @@ def stage_render(
             output_path=staged_paths["fullSize"],
             # Full-resolution X-Trans interpolation, with a no-op long-edge cap.
             max_width=1_000_000_000,
-            full_resolution_demosaic=True,
+            full_resolution_demosaic=render_scale > 0.5,
+            render_scale=render_scale,
             apply_default_lens_corrections=True,
             apply_default_exposure_calibration=True,
             apply_default_highlight_reconstruction=True,

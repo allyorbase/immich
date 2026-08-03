@@ -161,6 +161,7 @@ def create_app(config: RendererConfig | None = None) -> FastAPI:
                     profile_root=resolved_config.profile_root,
                     profile_slug=request.profile_slug,
                     settings=request.settings,
+                    render_scale=request.render_scale,
                     spatial_edits=request.spatial_edits,
                     full_size_path=outputs["fullSize"],
                     preview_path=outputs["preview"],
@@ -219,7 +220,9 @@ def create_app(config: RendererConfig | None = None) -> FastAPI:
             renderSummary=RenderSummary(
                 processModel=PROCESS_MODEL,
                 cameraModel=str(raw_metadata.get("camera_model", "")),
-                fullResolutionDemosaic=True,
+                fullResolutionDemosaic=bool(
+                    manifest.get("full_resolution_demosaic")
+                ),
                 rawHighlightHeadroomEffective=bool(headroom.get("effective")),
                 multiRawFusionEnabled=bool(multi_raw.get("fusion_enabled")),
             ),

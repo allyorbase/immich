@@ -1805,6 +1805,7 @@ def _decode_raf_linear_prophoto(
     lens_vignette_model: Optional[FujiVignetteModel] = None,
     apply_default_lens_corrections: bool = False,
     target_size: Optional[Tuple[int, int]] = None,
+    render_scale: float = 1.0,
     white_balance_resolver: Optional[
         Callable[
             [Tuple[float, float, float, float]],
@@ -1833,6 +1834,16 @@ def _decode_raf_linear_prophoto(
     _require_deterministic_libraw()
     if not isinstance(preserve_raw_highlight_headroom, bool):
         raise TypeError("preserve_raw_highlight_headroom must be boolean")
+    if (
+        isinstance(render_scale, bool)
+        or not isinstance(render_scale, (int, float))
+        or not math.isfinite(float(render_scale))
+        or not 0.0 < float(render_scale) <= 1.0
+    ):
+        raise ValueError("render scale must be finite and greater than 0 through 1")
+    render_scale = float(render_scale)
+    if target_size is not None and render_scale != 1.0:
+        raise ValueError("render scale and an exact target size are mutually exclusive")
     if (
         isinstance(_multi_raw_frame_index, bool)
         or not isinstance(_multi_raw_frame_index, int)
@@ -2046,10 +2057,22 @@ def _decode_raf_linear_prophoto(
         vignette_model=lens_vignette_model,
         enabled=apply_default_lens_corrections,
     )
-    if target_size is None:
-        linear = _downsample_average(linear, max_width).astype(np.float32)
-    else:
+    if target_size is not None:
         linear = _resize_linear_exact(linear, target_size)
+    elif render_scale < 1.0:
+        decode_scale = 1.0 if full_resolution_demosaic else 0.5
+        relative_scale = render_scale / decode_scale
+        if relative_scale > 1.0 + 1.0e-12:
+            raise RuntimeError(
+                "render scale requires a higher-resolution LibRaw decode"
+            )
+        scaled_size = (
+            max(1, round(linear.shape[1] * relative_scale)),
+            max(1, round(linear.shape[0] * relative_scale)),
+        )
+        linear = _resize_linear_exact(linear, scaled_size)
+    else:
+        linear = _downsample_average(linear, max_width).astype(np.float32)
 
     multi_raw_manifest = _multi_raw_default_render_manifest(multi_raw)
     frame_headroom_policies: list[Dict[str, object]] = []
@@ -2130,6 +2153,7 @@ def _decode_raf_linear_prophoto(
                         apply_default_lens_corrections
                     ),
                     target_size=target_size,
+                    render_scale=render_scale,
                     white_balance_resolver=white_balance_resolver,
                     preserve_raw_highlight_headroom=(
                         preserve_fuji_headroom
@@ -2255,6 +2279,7 @@ def render(
     apply_default_lens_corrections: bool = True,
     apply_default_exposure_calibration: bool = True,
     target_size: Optional[Tuple[int, int]] = None,
+    render_scale: float = 1.0,
     apply_default_highlight_reconstruction: bool = True,
     preserve_raw_highlight_headroom: bool = True,
     develop_settings: Optional[DevelopSettings] = None,
@@ -2328,6 +2353,7 @@ def render(
         lens_vignette_model=lens_vignette_model,
         apply_default_lens_corrections=apply_default_lens_corrections,
         target_size=target_size,
+        render_scale=render_scale,
         white_balance_resolver=white_balance_resolver,
         preserve_raw_highlight_headroom=preserve_raw_highlight_headroom,
     )
@@ -2439,6 +2465,7 @@ def render(
         "output_size": list(image.size),
         "preview_max_long_edge": max_width,
         "preview_target_size": list(target_size) if target_size else None,
+        "render_scale": render_scale,
         "preview_resampling": {
             "method": (
                 "float32_lanczos_exact"
@@ -2542,6 +2569,15 @@ def main() -> None:
         help=(
             "maximum preview long edge in pixels; the option name is retained "
             "for compatibility"
+        ),
+    )
+    parser.add_argument(
+        "--render-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "fractional output scale greater than 0 through 1; values at or "
+            "below 0.5 use LibRaw half-size demosaic"
         ),
     )
     parser.add_argument(
@@ -2695,6 +2731,7 @@ def main() -> None:
             not args.disable_default_exposure_calibration
         ),
         target_size=args.target_size,
+        render_scale=args.render_scale,
         develop_settings=develop_settings,
     )
     print(json.dumps(result, indent=2))

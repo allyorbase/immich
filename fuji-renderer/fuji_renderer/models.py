@@ -88,6 +88,13 @@ class RenderRequest(StrictModel):
         pattern=r"^[0-9a-f]{64}$",
     )
     settings: DevelopSettingsRequest
+    render_scale: float = Field(
+        alias="renderScale",
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        strict=True,
+    )
     spatial_edits: list[SpatialEdit] = Field(
         alias="spatialEdits",
         default_factory=list,
