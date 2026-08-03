@@ -1356,16 +1356,12 @@ impl NativeRenderer {
             .decoder
             .decode(&wrapper_path, decode_options)
             .with_context(|| format!("cannot decode M-RAW frame {frame_index}"))?;
-        if [decoded.width, decoded.height] != primary_dimensions
-            || decoded.metadata.identified_camera != primary_metadata.identified_camera
-            || decoded.metadata.geometry != primary_metadata.geometry
-            || decoded.metadata.orientation != primary_metadata.orientation
-            || decoded.metadata.half_size != primary_metadata.half_size
-            || decoded.metadata.applied_white_balance != primary_metadata.applied_white_balance
-            || decoded.metadata.headroom != primary_metadata.headroom
-        {
-            bail!("decoded M-RAW frame {frame_index} differs from the primary decode contract");
-        }
+        validate_mraw_auxiliary_decode_contract(
+            &decoded,
+            primary_dimensions,
+            primary_metadata,
+            frame_index,
+        )?;
         let lens_models = read_fuji_lens_models(&wrapper_path)
             .with_context(|| format!("cannot parse M-RAW frame {frame_index} lens corrections"))?;
         let lens_plan = LensCorrectionPlan::new(
@@ -1506,6 +1502,44 @@ impl NativeRenderer {
         }
         result
     }
+}
+
+fn validate_mraw_auxiliary_decode_contract(
+    decoded: &DecodedRaw,
+    primary_dimensions: [u32; 2],
+    primary_metadata: &DecodeMetadata,
+    frame_index: u32,
+) -> Result<()> {
+    let metadata = &decoded.metadata;
+    let mismatch = if [decoded.width, decoded.height] != primary_dimensions {
+        Some("dimensions")
+    } else if metadata.identified_camera != primary_metadata.identified_camera {
+        Some("camera identity")
+    } else if metadata.geometry != primary_metadata.geometry {
+        Some("active geometry")
+    } else if metadata.orientation != primary_metadata.orientation {
+        Some("orientation")
+    } else if metadata.half_size != primary_metadata.half_size {
+        Some("decode scale")
+    } else if metadata.applied_white_balance != primary_metadata.applied_white_balance {
+        Some("applied white balance")
+    } else if metadata.headroom.enabled != primary_metadata.headroom.enabled
+        || metadata.headroom.libraw_user_saturation
+            != primary_metadata.headroom.libraw_user_saturation
+    {
+        Some("highlight-headroom policy")
+    } else {
+        None
+    };
+    if let Some(field) = mismatch {
+        bail!("decoded M-RAW frame {frame_index} {field} differs from the primary decode contract");
+    }
+
+    // LibRaw may report a frame-local black level for an auxiliary exposure.
+    // Each PreparedRawSource consumes its own validated normalization scale,
+    // matching the Python oracle; requiring the complete HeadroomNormalization
+    // value to equal frame zero incorrectly rejects valid X100VI M-RAWs.
+    Ok(())
 }
 
 fn load_noise_reducer_from_env() -> Result<Option<OpenCvColorNoiseReducer>> {
@@ -1956,7 +1990,170 @@ impl<W: Write> Write for JpegCommentWriter<'_, W> {
 
 #[cfg(test)]
 mod tests {
+    use crate::raw::{GeometryPlan, HeadroomNormalization, IdentifiedCamera};
+
     use super::*;
+
+    #[test]
+    fn optionally_validates_mraw_auxiliary_decode_contract() {
+        let (Some(raw_path), Some(library_path)) = (
+            std::env::var_os("FUJI_TEST_MRAW_CONTRACT_RAW"),
+            std::env::var_os("FUJI_TEST_LIBRAW"),
+        ) else {
+            return;
+        };
+        let raw_path = PathBuf::from(raw_path);
+        let decoder = InstalledLibRaw::load(Path::new(&library_path)).expect("load LibRaw");
+        let container = parse_raf_multi_raw(&raw_path)
+            .expect("parse M-RAW")
+            .expect("M-RAW container");
+        let options = DecodeOptions::default();
+        let primary = decoder.decode(&raw_path, options).expect("decode primary");
+        let temporary = tempfile::tempdir().expect("temporary wrappers");
+        let mut observed_frame_local_normalization = false;
+        for frame_index in 1..container.frames.len() as u32 {
+            let wrapper_path = temporary.path().join(format!("frame{frame_index}.raf"));
+            let mut source = File::open(&raw_path).expect("open M-RAW");
+            let mut wrapper = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&wrapper_path)
+                .expect("create wrapper");
+            container
+                .materialization_plan(frame_index)
+                .expect("plan wrapper")
+                .execute(&mut source, &mut wrapper, &mut vec![0_u8; 1024 * 1024])
+                .expect("materialize wrapper");
+            wrapper.sync_all().expect("sync wrapper");
+            drop(wrapper);
+            let decoded = decoder
+                .decode(&wrapper_path, options)
+                .expect("decode wrapper");
+            observed_frame_local_normalization |=
+                decoded.metadata.headroom != primary.metadata.headroom;
+            validate_mraw_auxiliary_decode_contract(
+                &decoded,
+                [primary.width, primary.height],
+                &primary.metadata,
+                frame_index,
+            )
+            .expect("compatible M-RAW auxiliary contract");
+        }
+        assert!(
+            observed_frame_local_normalization,
+            "contract fixture must exercise frame-local headroom normalization"
+        );
+    }
+
+    fn mraw_contract_fixture() -> DecodedRaw {
+        DecodedRaw {
+            width: 3_864,
+            height: 2_576,
+            pixels: Vec::new(),
+            metadata: DecodeMetadata {
+                source_path: PathBuf::from("fixture.raf"),
+                rawpy_version: "0.21.0".to_owned(),
+                libraw_version: [0, 21, 2],
+                libraw_version_text: "0.21.2".to_owned(),
+                libraw_library: PathBuf::from("libraw.so"),
+                libraw_library_sha256: "fixture".to_owned(),
+                identified_camera: IdentifiedCamera {
+                    make: "Fujifilm".to_owned(),
+                    model: "X100VI".to_owned(),
+                    normalized_model: "X100VI".to_owned(),
+                },
+                camera_white_balance: [559.0, 302.0, 511.0, 0.0],
+                applied_white_balance: [559.0, 302.0, 511.0, 0.0],
+                geometry: GeometryPlan {
+                    source_origin: [60, 6],
+                    source_size: [7_752, 5_184],
+                    target_origin: [12, 21],
+                    target_size: [7_728, 5_152],
+                    full_mosaic_size: [7_872, 5_196],
+                    xtrans_phase_shift: [0, 3],
+                    shifted_xtrans: [[0; 6]; 6],
+                    shifted_xtrans_absolute: [[0; 6]; 6],
+                },
+                orientation: OutputOrientation::Native,
+                half_size: true,
+                headroom: HeadroomNormalization {
+                    enabled: true,
+                    libraw_user_saturation: Some(65_535),
+                    black_levels: Some([1_031; 4]),
+                    white_level: Some(16_383),
+                    normalization_divisor: 15_352,
+                    uint16_to_linear_scale: 1.0 / 15_352.0,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn mraw_contract_accepts_frame_local_headroom_normalization() {
+        let primary = mraw_contract_fixture();
+        let mut auxiliary = primary.clone();
+        auxiliary.metadata.headroom.black_levels = Some([1_025; 4]);
+        auxiliary.metadata.headroom.normalization_divisor = 15_358;
+        auxiliary.metadata.headroom.uint16_to_linear_scale = 1.0 / 15_358.0;
+
+        assert_ne!(auxiliary.metadata.headroom, primary.metadata.headroom);
+        validate_mraw_auxiliary_decode_contract(
+            &auxiliary,
+            [primary.width, primary.height],
+            &primary.metadata,
+            1,
+        )
+        .expect("frame-local normalization must remain compatible");
+    }
+
+    #[test]
+    fn mraw_contract_still_rejects_headroom_policy_changes() {
+        let primary = mraw_contract_fixture();
+        let mut disabled = primary.clone();
+        disabled.metadata.headroom.enabled = false;
+        disabled.metadata.headroom.libraw_user_saturation = None;
+        let mut saturation = primary.clone();
+        saturation.metadata.headroom.libraw_user_saturation = Some(16_383);
+
+        for auxiliary in [disabled, saturation] {
+            let error = validate_mraw_auxiliary_decode_contract(
+                &auxiliary,
+                [primary.width, primary.height],
+                &primary.metadata,
+                2,
+            )
+            .expect_err("headroom policy mismatch must fail");
+            assert!(error.to_string().contains("highlight-headroom policy"));
+        }
+    }
+
+    #[test]
+    fn mraw_contract_still_rejects_structural_and_color_changes() {
+        let primary = mraw_contract_fixture();
+
+        let mut dimensions = primary.clone();
+        dimensions.width -= 1;
+        let mut geometry = primary.clone();
+        geometry.metadata.geometry.target_origin[0] += 1;
+        let mut white_balance = primary.clone();
+        white_balance.metadata.applied_white_balance[0] += 1.0;
+
+        for (auxiliary, expected_field) in [
+            (dimensions, "dimensions"),
+            (geometry, "active geometry"),
+            (white_balance, "applied white balance"),
+        ] {
+            let error = validate_mraw_auxiliary_decode_contract(
+                &auxiliary,
+                [primary.width, primary.height],
+                &primary.metadata,
+                1,
+            )
+            .expect_err("incompatible M-RAW auxiliary must fail");
+            assert!(error.to_string().contains(expected_field));
+        }
+    }
 
     #[test]
     fn request_settings_are_losslessly_promoted() {
