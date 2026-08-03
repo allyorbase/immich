@@ -1,3 +1,4 @@
+import { exiftool } from 'exiftool-vendored';
 import sharp from 'sharp';
 import { AssetFace } from 'src/database';
 import { AssetEditAction, FujiDevelopProcessModel, FujiProfileSlug, MirrorAxis } from 'src/dtos/editing.dto';
@@ -12,6 +13,7 @@ import {
   FujiPreviewRequest,
   FujiRenderRequest,
   FujiRenderSupersededError,
+  FUJI_PROFILE_METADATA,
   MediaRepository,
 } from 'src/repositories/media.repository';
 import { checkFaceVisibility, checkOcrVisibility } from 'src/utils/editor';
@@ -78,6 +80,148 @@ describe(MediaRepository.name, () => {
   });
 
   describe('Fuji renderer client', () => {
+    it('defines canonical EXIF metadata for every supported Fuji profile', () => {
+      expect(FUJI_PROFILE_METADATA).toEqual({
+        [FujiProfileSlug.ProviaStandard]: {
+          filmMode: 'PROVIA/Standard',
+          filmModeCode: 0x000,
+          saturationCode: 0x8000,
+        },
+        [FujiProfileSlug.VelviaVivid]: {
+          filmMode: 'Velvia/Vivid',
+          filmModeCode: 0x200,
+          saturationCode: 0x8000,
+        },
+        [FujiProfileSlug.AstiaSoft]: { filmMode: 'ASTIA/Soft', filmModeCode: 0x120, saturationCode: 0x8000 },
+        [FujiProfileSlug.ClassicChrome]: {
+          filmMode: 'CLASSIC CHROME',
+          filmModeCode: 0x600,
+          saturationCode: 0x8000,
+        },
+        [FujiProfileSlug.RealaAceV2]: { filmMode: 'REALA ACE', filmModeCode: 0xb00, saturationCode: 0x8000 },
+        [FujiProfileSlug.ProNegHi]: { filmMode: 'PRO Neg. Hi', filmModeCode: 0x501, saturationCode: 0x8000 },
+        [FujiProfileSlug.ProNegStd]: { filmMode: 'PRO Neg. Std', filmModeCode: 0x500, saturationCode: 0x8000 },
+        [FujiProfileSlug.ClassicNeg]: { filmMode: 'Classic Neg.', filmModeCode: 0x800, saturationCode: 0x8000 },
+        [FujiProfileSlug.NostalgicNeg]: {
+          filmMode: 'Nostalgic Neg.',
+          filmModeCode: 0xa00,
+          saturationCode: 0x8000,
+        },
+        [FujiProfileSlug.EternaCinema]: {
+          filmMode: 'ETERNA/Cinema',
+          filmModeCode: 0x700,
+          saturationCode: 0x8000,
+        },
+        [FujiProfileSlug.BleachBypass]: {
+          filmMode: 'ETERNA BLEACH BYPASS',
+          filmModeCode: 0x900,
+          saturationCode: 0x8000,
+        },
+        [FujiProfileSlug.Acros]: { filmMode: 'ACROS', filmModeCode: 0x000, saturationCode: 0x500 },
+        [FujiProfileSlug.AcrosGFilter]: {
+          filmMode: 'ACROS+G Filter',
+          filmModeCode: 0x000,
+          saturationCode: 0x503,
+        },
+        [FujiProfileSlug.AcrosRFilter]: {
+          filmMode: 'ACROS+R Filter',
+          filmModeCode: 0x000,
+          saturationCode: 0x501,
+        },
+        [FujiProfileSlug.AcrosYeFilter]: {
+          filmMode: 'ACROS+Ye Filter',
+          filmModeCode: 0x000,
+          saturationCode: 0x502,
+        },
+        [FujiProfileSlug.Monochrome]: { filmMode: 'MONOCHROME', filmModeCode: 0x000, saturationCode: 0x300 },
+        [FujiProfileSlug.MonochromeGFilter]: {
+          filmMode: 'MONOCHROME+G Filter',
+          filmModeCode: 0x000,
+          saturationCode: 0x303,
+        },
+        [FujiProfileSlug.MonochromeRFilter]: {
+          filmMode: 'MONOCHROME+R Filter',
+          filmModeCode: 0x000,
+          saturationCode: 0x301,
+        },
+        [FujiProfileSlug.MonochromeYeFilter]: {
+          filmMode: 'MONOCHROME+Ye Filter',
+          filmModeCode: 0x000,
+          saturationCode: 0x302,
+        },
+        [FujiProfileSlug.Sepia]: { filmMode: 'SEPIA', filmModeCode: 0x000, saturationCode: 0x310 },
+      });
+      expect(Object.keys(FUJI_PROFILE_METADATA).sort()).toEqual(Object.values(FujiProfileSlug).sort());
+    });
+
+    it('copies source metadata before patching rendered Fuji metadata in a separate write', async () => {
+      const sourcePath = '/data/library/DXT00001.RAF';
+      const outputPath = `/data/thumbs/01234567-89ab-4cde-8fab-0123456789ab_fullsize_fuji_${'a'.repeat(64)}_edited.jpeg`;
+      const write = vi.spyOn(exiftool, 'write').mockResolvedValue({} as never);
+
+      await sut.writeFujiRenderMetadata({
+        sourcePath,
+        outputPath,
+        assetId: '01234567-89ab-4cde-8fab-0123456789ab',
+        profileSlug: FujiProfileSlug.AcrosRFilter,
+        width: 7728,
+        height: 5152,
+      });
+
+      expect(write).toHaveBeenNthCalledWith(1, outputPath, {}, {
+        ignoreMinorErrors: true,
+        writeArgs: [
+          '-TagsFromFile',
+          sourcePath,
+          '-all:all',
+          '--Comment',
+          '--ICC_Profile',
+          '-overwrite_original',
+        ],
+      });
+      expect(write).toHaveBeenNthCalledWith(
+        2,
+        outputPath,
+        {},
+        {
+          ignoreMinorErrors: true,
+          writeArgs: [
+            '-FujiFilm:FilmMode#=0',
+            '-FujiFilm:Saturation#=1281',
+            '-IFD0:Orientation#=1',
+            '-IFD1:Orientation#=1',
+            '-ExifIFD:ExifImageWidth=7728',
+            '-ExifIFD:ExifImageHeight=5152',
+            '-ExifIFD:ColorSpace#=1',
+            '-overwrite_original',
+          ],
+        },
+      );
+      expect(write).toHaveBeenCalledTimes(2);
+      write.mockRestore();
+    });
+
+    it('rejects the render when the metadata patch fails', async () => {
+      const outputPath = `/data/thumbs/01234567-89ab-4cde-8fab-0123456789ab_fullsize_fuji_${'a'.repeat(64)}_edited.jpeg`;
+      const write = vi
+        .spyOn(exiftool, 'write')
+        .mockResolvedValueOnce({} as never)
+        .mockRejectedValueOnce(new Error('metadata patch failed'));
+
+      await expect(
+        sut.writeFujiRenderMetadata({
+          sourcePath: '/data/library/DXT00001.RAF',
+          outputPath,
+          assetId: '01234567-89ab-4cde-8fab-0123456789ab',
+          profileSlug: FujiProfileSlug.NostalgicNeg,
+          width: 7728,
+          height: 5152,
+        }),
+      ).rejects.toThrow('metadata patch failed');
+      expect(write).toHaveBeenCalledTimes(2);
+      write.mockRestore();
+    });
+
     const request: FujiRenderRequest = {
       inputPath: '/data/library/DXT00001.RAF',
       profileSlug: FujiProfileSlug.NostalgicNeg,

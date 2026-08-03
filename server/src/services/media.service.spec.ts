@@ -1623,6 +1623,14 @@ describe(MediaService.name, () => {
           },
         }),
       );
+      expect(mocks.media.writeFujiRenderMetadata).toHaveBeenCalledWith({
+        sourcePath: sourceAsset.originalPath,
+        outputPath: expect.stringContaining(`${editAssetId}_fullsize_fuji_${revision}_edited.jpeg`),
+        assetId: editAssetId,
+        profileSlug: FujiProfileSlug.NostalgicNeg,
+        width: 100,
+        height: 200,
+      });
       expect(mocks.asset.reserveFujiRenderOutputs).toHaveBeenCalledWith(
         editAssetId,
         expect.arrayContaining([expect.stringContaining(editAssetId)]),
@@ -1637,6 +1645,7 @@ describe(MediaService.name, () => {
           checksum,
           fileSizeInByte: 12_345,
           thumbhash,
+          filmMode: 'Nostalgic Neg.',
           width: 100,
           height: 200,
           files: expect.arrayContaining([
@@ -1646,12 +1655,76 @@ describe(MediaService.name, () => {
           ]),
         }),
       );
+      expect(mocks.media.writeFujiRenderMetadata.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.crypto.hashFile.mock.invocationCallOrder[0],
+      );
+      expect(mocks.crypto.hashFile.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.asset.publishFujiEditIfCurrent.mock.invocationCallOrder[0],
+      );
       expect(mocks.assetEdit.replaceAll).not.toHaveBeenCalled();
       expect(mocks.asset.commitEditedFilesIfCurrent).not.toHaveBeenCalled();
       expect(mocks.event.emit).toHaveBeenCalledWith('StackCreate', {
         stackId,
         userId: sourceAsset.ownerId,
       });
+    });
+
+    it('does not hash or publish a Fuji JPEG when metadata preservation fails', async () => {
+      const sourceAsset = AssetFactory.from({ originalFileName: 'DXT00001.RAF' })
+        .exif({ make: 'FUJIFILM', model: 'X-T5' })
+        .build();
+      const editAssetId = newUuid();
+      const pendingEdits: PersistedAssetEditActionItem[] = [
+        { id: newUuid(), action: AssetEditAction.FujiDevelop, parameters: fujiDevelopParameters },
+      ];
+      const revision = getAssetEditRevision(pendingEdits);
+      const request = {
+        sourceAssetId: sourceAsset.id,
+        editAssetId,
+        pendingEdits,
+        requestedRevision: revision,
+        publishedRevision: null,
+        status: 'pending' as const,
+        lastError: null,
+        updateId: newUuid(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      mocks.asset.getCurrentFujiEditRequest.mockResolvedValue(request);
+      mocks.assetJob.getForGenerateThumbnailJob.mockResolvedValue(getForGenerateThumbnail(sourceAsset));
+      mocks.media.renderFujiRaw.mockImplementation((renderRequest) =>
+        Promise.resolve({
+          outputPath: renderRequest.outputs.fullSizePath,
+          profileSlug: renderRequest.profileSlug,
+          renderRevision: renderRequest.renderRevision,
+          rendererVersion: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+          rendererRelease: 'film-simulation-baseline-v2',
+          width: 100,
+          height: 200,
+          outputs: {
+            fullSize: { path: renderRequest.outputs.fullSizePath, width: 100, height: 200 },
+            preview: { path: renderRequest.outputs.previewPath, width: 100, height: 200 },
+            thumbnail: { path: renderRequest.outputs.thumbnailPath, width: 100, height: 200 },
+          },
+          renderSummary: {
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            cameraModel: 'X-T5',
+            fullResolutionDemosaic: true,
+            rawHighlightHeadroomEffective: true,
+            multiRawFusionEnabled: false,
+          },
+        }),
+      );
+      mocks.media.writeFujiRenderMetadata.mockRejectedValue(new Error('metadata patch failed'));
+
+      await expect(
+        sut.handleAssetEditThumbnailGeneration({ id: editAssetId, fujiSourceId: sourceAsset.id, revision }),
+      ).rejects.toThrow('metadata patch failed');
+
+      expect(mocks.media.generateThumbhash).not.toHaveBeenCalled();
+      expect(mocks.storage.stat).not.toHaveBeenCalled();
+      expect(mocks.crypto.hashFile).not.toHaveBeenCalled();
+      expect(mocks.asset.publishFujiEditIfCurrent).not.toHaveBeenCalled();
     });
 
     it('still reports success when immediate cleanup scheduling fails after Fuji publication', async () => {

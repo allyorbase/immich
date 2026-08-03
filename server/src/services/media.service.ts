@@ -28,7 +28,7 @@ import {
 } from 'src/enum';
 import { AssetJobRepository } from 'src/repositories/asset-job.repository';
 import { BoundingBox } from 'src/repositories/machine-learning.repository';
-import { getFujiRendererTimeout } from 'src/repositories/media.repository';
+import { getFujiProfileMetadata, getFujiRendererTimeout } from 'src/repositories/media.repository';
 import { BaseService } from 'src/services/base.service';
 import {
   AudioStreamInfo,
@@ -307,6 +307,7 @@ export class MediaService extends BaseService {
       files: generated.files,
       reservedFujiPaths: generated.reservedFujiPaths,
       thumbhash: generated.thumbhash,
+      filmMode: generated.filmMode,
       ...generated.fullsizeDimensions,
     });
 
@@ -1182,6 +1183,15 @@ export class MediaService extends BaseService {
       },
     });
 
+    await this.mediaRepository.writeFujiRenderMetadata({
+      sourcePath: asset.originalPath,
+      outputPath: rendered.outputs.fullSize.path,
+      assetId: asset.id,
+      profileSlug: parameters.profileSlug,
+      width: rendered.outputs.fullSize.width,
+      height: rendered.outputs.fullSize.height,
+    });
+
     const thumbhash = await this.mediaRepository.generateThumbhash(rendered.outputs.fullSize.path, {
       colorspace: Colorspace.Srgb,
       processInvalidImages: false,
@@ -1195,6 +1205,7 @@ export class MediaService extends BaseService {
         width: rendered.outputs.fullSize.width,
         height: rendered.outputs.fullSize.height,
       },
+      filmMode: getFujiProfileMetadata(parameters.profileSlug).filmMode,
       reservedFujiPaths,
     };
   }

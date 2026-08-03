@@ -144,6 +144,128 @@ const LOWER_HEX_64 = /^[0-9a-f]{64}$/;
 
 type FujiRenderedFile = ImageDimensions & { path: string };
 
+export type FujiProfileMetadata = {
+  /** Canonical value persisted in Immich's asset_exif.filmMode column. */
+  filmMode: string;
+  /** Raw Fujifilm MakerNote FilmMode (0x1401) value. */
+  filmModeCode: number;
+  /** Raw Fujifilm MakerNote Saturation (0x1003) value. */
+  saturationCode: number;
+};
+
+const FUJI_COLOR_SATURATION_CODE = 0x8000;
+const FUJI_PROVIA_FILM_MODE_CODE = 0x000;
+
+/**
+ * Canonical metadata for every profile the independent Fuji renderer accepts.
+ *
+ * Fujifilm records colour simulations in MakerNote FilmMode. ACROS,
+ * Monochrome, and Sepia instead retain PROVIA in FilmMode and encode their
+ * identity in MakerNote Saturation. Keep the human-readable labels aligned
+ * with Immich's existing EXIF-to-film-simulation presentation vocabulary.
+ */
+export const FUJI_PROFILE_METADATA: Record<FujiProfileSlug, FujiProfileMetadata> = {
+  [FujiProfileSlug.ProviaStandard]: {
+    filmMode: 'PROVIA/Standard',
+    filmModeCode: 0x000,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.VelviaVivid]: {
+    filmMode: 'Velvia/Vivid',
+    filmModeCode: 0x200,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.AstiaSoft]: {
+    filmMode: 'ASTIA/Soft',
+    filmModeCode: 0x120,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.ClassicChrome]: {
+    filmMode: 'CLASSIC CHROME',
+    filmModeCode: 0x600,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.RealaAceV2]: {
+    filmMode: 'REALA ACE',
+    filmModeCode: 0xb00,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.ProNegHi]: {
+    filmMode: 'PRO Neg. Hi',
+    filmModeCode: 0x501,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.ProNegStd]: {
+    filmMode: 'PRO Neg. Std',
+    filmModeCode: 0x500,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.ClassicNeg]: {
+    filmMode: 'Classic Neg.',
+    filmModeCode: 0x800,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.NostalgicNeg]: {
+    filmMode: 'Nostalgic Neg.',
+    filmModeCode: 0xa00,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.EternaCinema]: {
+    filmMode: 'ETERNA/Cinema',
+    filmModeCode: 0x700,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.BleachBypass]: {
+    filmMode: 'ETERNA BLEACH BYPASS',
+    filmModeCode: 0x900,
+    saturationCode: FUJI_COLOR_SATURATION_CODE,
+  },
+  [FujiProfileSlug.Acros]: { filmMode: 'ACROS', filmModeCode: FUJI_PROVIA_FILM_MODE_CODE, saturationCode: 0x500 },
+  [FujiProfileSlug.AcrosGFilter]: {
+    filmMode: 'ACROS+G Filter',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x503,
+  },
+  [FujiProfileSlug.AcrosRFilter]: {
+    filmMode: 'ACROS+R Filter',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x501,
+  },
+  [FujiProfileSlug.AcrosYeFilter]: {
+    filmMode: 'ACROS+Ye Filter',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x502,
+  },
+  [FujiProfileSlug.Monochrome]: {
+    filmMode: 'MONOCHROME',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x300,
+  },
+  [FujiProfileSlug.MonochromeGFilter]: {
+    filmMode: 'MONOCHROME+G Filter',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x303,
+  },
+  [FujiProfileSlug.MonochromeRFilter]: {
+    filmMode: 'MONOCHROME+R Filter',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x301,
+  },
+  [FujiProfileSlug.MonochromeYeFilter]: {
+    filmMode: 'MONOCHROME+Ye Filter',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x302,
+  },
+  [FujiProfileSlug.Sepia]: {
+    filmMode: 'SEPIA',
+    filmModeCode: FUJI_PROVIA_FILM_MODE_CODE,
+    saturationCode: 0x310,
+  },
+};
+
+export const getFujiProfileMetadata = (profileSlug: FujiProfileSlug): FujiProfileMetadata =>
+  FUJI_PROFILE_METADATA[profileSlug];
+
 export type FujiRenderResponse = ImageDimensions & {
   outputPath: string;
   profileSlug: FujiProfileSlug;
@@ -335,6 +457,76 @@ export class MediaRepository {
     }
 
     return result as unknown as FujiRenderResponse;
+  }
+
+  /**
+   * Attach the immutable source metadata to a completed full-size Fuji JPEG,
+   * then patch fields whose meaning changed during development.
+   *
+   * Both ExifTool operations are intentionally fatal. The caller invokes this
+   * before hashing or publication, so a partial or rejected metadata write can
+   * never produce a published asset whose bytes and database recipe disagree.
+   */
+  async writeFujiRenderMetadata({
+    sourcePath,
+    outputPath,
+    assetId,
+    profileSlug,
+    width,
+    height,
+  }: {
+    sourcePath: string;
+    outputPath: string;
+    assetId: string;
+    profileSlug: FujiProfileSlug;
+    width: number;
+    height: number;
+  }): Promise<void> {
+    if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) {
+      throw new Error('Fuji metadata dimensions must be positive integers');
+    }
+    const escapedAssetId = assetId.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const expectedName = new RegExp(`(?:^|/)${escapedAssetId}_fullsize_fuji_[0-9a-f]{64}_edited\\.jpeg$`);
+    if (!expectedName.test(outputPath)) {
+      throw new Error('Fuji metadata output path does not match the generated asset UUID');
+    }
+
+    const metadata = getFujiProfileMetadata(profileSlug);
+
+    // Keep original groups (including the Fujifilm MakerNote block) instead of
+    // flattening the RAF metadata into ExifTool's preferred JPEG groups.
+    await exiftool.write(outputPath, {}, {
+      ignoreMinorErrors: true,
+      writeArgs: [
+        '-TagsFromFile',
+        sourcePath,
+        '-all:all',
+        // The rendered JPEG's COM marker binds otherwise identical pixels to
+        // their generated Immich asset. Never replace it with a source comment.
+        '--Comment',
+        // The renderer emits sRGB; retaining a source profile would make the
+        // copied metadata contradict the output pixels.
+        '--ICC_Profile',
+        '-overwrite_original',
+      ],
+    });
+
+    // Use fully qualified raw tag names. A combined copy-and-override command
+    // leaves the source MakerNote value in place, so this must remain a second
+    // ExifTool write after the source metadata has landed.
+    await exiftool.write(outputPath, {}, {
+      ignoreMinorErrors: true,
+      writeArgs: [
+        `-FujiFilm:FilmMode#=${metadata.filmModeCode}`,
+        `-FujiFilm:Saturation#=${metadata.saturationCode}`,
+        '-IFD0:Orientation#=1',
+        '-IFD1:Orientation#=1',
+        `-ExifIFD:ExifImageWidth=${width}`,
+        `-ExifIFD:ExifImageHeight=${height}`,
+        '-ExifIFD:ColorSpace#=1',
+        '-overwrite_original',
+      ],
+    });
   }
 
   async prepareFujiPreview(request: FujiPrepareRequest, cancellation?: AbortSignal): Promise<FujiPrepareResponse> {

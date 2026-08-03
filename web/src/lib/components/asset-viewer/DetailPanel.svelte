@@ -295,7 +295,8 @@
 
       {#if asset.exifInfo?.filmMode || fujiSourceAsset}
         <DetailPanelFilmSimulation
-          filmMode={fujiSourceAsset?.exifInfo?.filmMode ?? asset.exifInfo?.filmMode ?? 'PROVIA/Standard'}
+          filmMode={asset.exifInfo?.filmMode ?? fujiSourceAsset?.exifInfo?.filmMode ?? 'PROVIA/Standard'}
+          asShotFilmMode={fujiSourceAsset?.exifInfo?.filmMode ?? asset.exifInfo?.filmMode ?? 'PROVIA/Standard'}
           {asset}
           sourceAsset={fujiSourceAsset}
           {isOwner}

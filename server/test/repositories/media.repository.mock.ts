@@ -7,6 +7,7 @@ export const newMediaRepositoryMock = (): Mocked<RepositoryInterface<MediaReposi
     renderFujiRaw: vitest.fn(),
     prepareFujiPreview: vitest.fn(),
     renderFujiPreview: vitest.fn(),
+    writeFujiRenderMetadata: vitest.fn().mockResolvedValue(undefined),
     cleanupFujiRenderedFiles: vitest.fn().mockResolvedValue(undefined),
     generateThumbnail: vitest.fn().mockImplementation(() => Promise.resolve()),
     writeExif: vitest.fn().mockImplementation(() => Promise.resolve()),

@@ -750,6 +750,7 @@ export class AssetRepository {
     files,
     reservedFujiPaths,
     thumbhash,
+    filmMode,
     width,
     height,
   }: {
@@ -762,6 +763,7 @@ export class AssetRepository {
     files: EditedFileUpsert[];
     reservedFujiPaths: string[];
     thumbhash: Buffer;
+    filmMode: string;
     width: number;
     height: number;
   }): Promise<PublishFujiEditResult | RejectedFujiEditResult> {
@@ -784,6 +786,9 @@ export class AssetRepository {
     const requestedFullSize = files.find(({ type }) => type === AssetFileType.FullSize);
     if (!requestedFullSize?.path.endsWith('.jpeg') || fileSizeInByte <= 0 || !Number.isSafeInteger(fileSizeInByte)) {
       throw new Error('Fuji publication requires a non-empty full-size JPEG');
+    }
+    if (!filmMode.trim()) {
+      throw new Error('Fuji publication requires a canonical film mode');
     }
     const failed = (fujiCleanupPending = uniqueReservedPaths.length > 0) => ({
       committed: false as const,
@@ -1000,7 +1005,7 @@ export class AssetRepository {
           description: sourceExif?.description ?? '',
           projectionType: null,
           orientation: '1',
-          filmMode: null,
+          filmMode,
           profileDescription: 'sRGB IEC61966-2.1',
           colorspace: 'sRGB',
           bitsPerSample: 8,
@@ -1013,7 +1018,7 @@ export class AssetRepository {
             exifImageWidth: width,
             exifImageHeight: height,
             orientation: '1',
-            filmMode: null,
+            filmMode,
             profileDescription: 'sRGB IEC61966-2.1',
             colorspace: 'sRGB',
             bitsPerSample: 8,

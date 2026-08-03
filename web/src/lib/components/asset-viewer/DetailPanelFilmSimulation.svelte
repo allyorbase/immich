@@ -37,6 +37,7 @@
 
   interface Props {
     filmMode: string;
+    asShotFilmMode?: string;
     asset?: AssetResponseDto;
     sourceAsset?: AssetResponseDto;
     isOwner?: boolean;
@@ -51,6 +52,7 @@
 
   let {
     filmMode,
+    asShotFilmMode,
     asset,
     sourceAsset,
     isOwner = false,
@@ -59,6 +61,7 @@
     onPreviewed,
     onPreviewCleared,
   }: Props = $props();
+  let resolvedAsShotFilmMode = $derived(asShotFilmMode ?? filmMode);
   let selectorOpen = $state(false);
   let levelsOpen = $state(false);
   let isLoading = $state(false);
@@ -71,7 +74,9 @@
   let storedEdits = $state<StoredAssetEdit[]>([]);
   let editAssetId = $state<string>();
   let settings = $state<FujiDevelopSettings>(defaultFujiDevelopSettings());
-  let profileSlug = $state<FujiFilmSimulationSlug>(getAsShotFujiProfileSlug(filmMode));
+  let profileSlug = $state<FujiFilmSimulationSlug>(getAsShotFujiProfileSlug(asShotFilmMode ?? filmMode));
+  let persistedProfileSlug = $state<FujiFilmSimulationSlug>();
+  let lastDisplayedPreviewSlug = $state<FujiFilmSimulationSlug>();
   let savedSignature = $state<string>();
   let initialDraftSignature = $state<string>();
   let hasUnpublishedEdit = $state(false);
@@ -81,6 +86,8 @@
   let previewTimer: ReturnType<typeof setTimeout> | undefined;
   let previewAbort: AbortController | undefined;
   let prepareAbort: AbortController | undefined;
+  let displayContextKey: string | undefined;
+  let lastDisplayedPreviewSequence = 0;
 
   let canEdit = $derived(
     Boolean(
@@ -95,11 +102,16 @@
   let isApplying = $derived(Boolean(sourceAsset?.id && activeApply?.sourceAssetId === sourceAsset.id));
   let isPreviewing = $derived(previewState === 'waiting' || previewState === 'rendering');
   let selectedGraphic = $derived(getFilmSimulationBySlug(profileSlug));
-  // This banner describes immutable camera EXIF. The requested development
-  // profile is shown separately below and must never masquerade as the RAW's
-  // as-shot film simulation, even while a render is pending or has failed.
-  let graphic = $derived(getFilmSimulationGraphic(filmMode));
-  let displayTitle = $derived(filmMode);
+  // The banner describes the pixels that are actually visible: a successfully
+  // displayed transient preview, then the exact mapped edit JPEG's published
+  // recipe, and otherwise the selected asset's own immutable EXIF identity.
+  // `profileSlug` is deliberately not used here because it changes before a
+  // requested preview has rendered.
+  let displayedProfileSlug = $derived(lastDisplayedPreviewSlug ?? persistedProfileSlug);
+  let graphic = $derived(
+    displayedProfileSlug ? getFilmSimulationBySlug(displayedProfileSlug) : getFilmSimulationGraphic(filmMode),
+  );
+  let displayTitle = $derived(displayedProfileSlug ? getFilmSimulationBySlug(displayedProfileSlug).label : filmMode);
   let isClassicChrome = $derived(graphic?.slug === 'classic-chrome');
   let bannerConfig = $derived(graphic?.banner ? filmSimulationBannerConfigs[graphic.banner] : undefined);
   let isVectorBanner = $derived(isClassicChrome || Boolean(bannerConfig));
@@ -123,6 +135,16 @@
   const cancelPreviewPreparation = () => {
     prepareAbort?.abort();
     prepareAbort = undefined;
+  };
+
+  const resetDisplayedPreview = (sequenceFloor = previewSequence) => {
+    lastDisplayedPreviewSequence = Math.max(lastDisplayedPreviewSequence, sequenceFloor);
+    lastDisplayedPreviewSlug = undefined;
+  };
+
+  const clearDisplayedPreview = (sourceAssetId: string) => {
+    resetDisplayedPreview();
+    void onPreviewCleared?.(sourceAssetId);
   };
 
   const startPreviewPreparation = (sourceAssetId: string) => {
@@ -190,6 +212,8 @@
       const developEdit = findFujiDevelopEdit(edits);
       editAssetId = response.assetId !== selectedAsset.id || Boolean(developEdit) ? response.assetId : undefined;
       storedEdits = edits;
+      persistedProfileSlug =
+        response.assetId === selectedAsset.id && developEdit ? developEdit.parameters.profileSlug : undefined;
       profileSlug = developEdit?.parameters.profileSlug ?? asShotSlug;
       settings = developEdit ? settingsFromParameters(developEdit.parameters) : defaultFujiDevelopSettings();
       savedSignature = developEdit ? fujiDevelopSignature(developEdit.parameters) : undefined;
@@ -202,6 +226,7 @@
           handleError(error, $t('fuji_develop_load_error'), { notify: false }) ?? $t('fuji_develop_load_error');
         storedEdits = [];
         editAssetId = undefined;
+        persistedProfileSlug = undefined;
         profileSlug = asShotSlug;
         settings = defaultFujiDevelopSettings();
         savedSignature = undefined;
@@ -218,8 +243,16 @@
   $effect(() => {
     const selectedAsset = canEdit ? asset : undefined;
     const source = canEdit ? sourceAsset : undefined;
-    const asShotSlug = getAsShotFujiProfileSlug(filmMode);
+    const asShotSlug = getAsShotFujiProfileSlug(resolvedAsShotFilmMode);
     const sequence = ++loadSequence;
+    const nextDisplayContextKey = selectedAsset && source ? `${selectedAsset.id}:${source.id}` : undefined;
+
+    if (displayContextKey !== nextDisplayContextKey) {
+      cancelPreviewRequest();
+      displayContextKey = nextDisplayContextKey;
+      persistedProfileSlug = undefined;
+      resetDisplayedPreview();
+    }
 
     if (!selectedAsset || !source) {
       const resetSettings = defaultFujiDevelopSettings();
@@ -227,6 +260,7 @@
       cancelPreviewPreparation();
       storedEdits = [];
       editAssetId = undefined;
+      persistedProfileSlug = undefined;
       profileSlug = asShotSlug;
       settings = resetSettings;
       savedSignature = undefined;
@@ -251,7 +285,9 @@
     previewState = 'idle';
     previewError = '';
     if (sourceAsset) {
-      void onPreviewCleared?.(sourceAsset.id);
+      clearDisplayedPreview(sourceAsset.id);
+    } else {
+      resetDisplayedPreview();
     }
   };
 
@@ -259,6 +295,7 @@
     parameters: FujiDevelopParameters,
     mergedEdits: StoredAssetEdit[],
     sourceAssetId: string,
+    selectedAssetId: string,
     sequence: number,
   ) => {
     const controller = new AbortController();
@@ -273,18 +310,28 @@
         edits: mergedEdits,
         signal: controller.signal,
       });
-      if (sequence !== previewSequence || sourceAsset?.id !== sourceAssetId) {
+      if (sequence !== previewSequence || sourceAsset?.id !== sourceAssetId || asset?.id !== selectedAssetId) {
         return;
       }
-      await onPreviewed?.(result);
-      if (sequence === previewSequence && sourceAsset?.id === sourceAssetId) {
+      if (onPreviewed) {
+        await onPreviewed(result);
+        if (
+          sourceAsset?.id === sourceAssetId &&
+          asset?.id === selectedAssetId &&
+          sequence >= lastDisplayedPreviewSequence
+        ) {
+          lastDisplayedPreviewSequence = sequence;
+          lastDisplayedPreviewSlug = parameters.profileSlug;
+        }
+      }
+      if (sequence === previewSequence && sourceAsset?.id === sourceAssetId && asset?.id === selectedAssetId) {
         previewState = 'ready';
       }
     } catch (error) {
       if (sequence !== previewSequence || controller.signal.aborted || (error as Error)?.name === 'AbortError') {
         return;
       }
-      void onPreviewCleared?.(sourceAssetId);
+      clearDisplayedPreview(sourceAssetId);
       previewState = 'error';
       previewError =
         handleError(error, $t('fuji_develop_preview_error'), { notify: false }) ?? $t('fuji_develop_preview_error');
@@ -296,11 +343,11 @@
   };
 
   const queueDraftPreview = (parameters = createFujiDevelopParameters(profileSlug, settings)) => {
-    if (!sourceAsset || !canEdit || isLoading || isApplying || loadError) {
+    if (!asset || !sourceAsset || !canEdit || isLoading || isApplying || loadError) {
       return;
     }
     if (!isFujiDevelopParameters(parameters)) {
-      void onPreviewCleared?.(sourceAsset.id);
+      clearDisplayedPreview(sourceAsset.id);
       previewState = 'error';
       previewError = $t('fuji_develop_invalid_settings');
       return;
@@ -315,11 +362,12 @@
     cancelPreviewRequest();
     const sequence = ++previewSequence;
     const sourceAssetId = sourceAsset.id;
+    const selectedAssetId = asset.id;
     const mergedEdits = mergeFujiDevelopEdit(storedEdits, parameters);
     previewState = 'waiting';
     previewError = '';
     previewTimer = setTimeout(() => {
-      void renderDraftPreview(parameters, mergedEdits, sourceAssetId, sequence);
+      void renderDraftPreview(parameters, mergedEdits, sourceAssetId, selectedAssetId, sequence);
     }, 350);
   };
 
@@ -419,7 +467,17 @@
         toastManager.primary($t('fuji_develop_success'));
       }
 
-      await onDeveloped?.({ sourceAssetId, editAssetId: response.assetId });
+      if (onDeveloped) {
+        const developed = onDeveloped({ sourceAssetId, editAssetId: response.assetId });
+        // AssetViewer clears the transient blob synchronously at the start of
+        // this callback. Stop identifying it as the displayed preview while
+        // the canonical edit asset and refreshed stack are fetched.
+        if (asset?.id === response.assetId) {
+          persistedProfileSlug = parameters.profileSlug;
+        }
+        resetDisplayedPreview();
+        await developed;
+      }
     } catch (error) {
       if (sourceAsset?.id !== sourceAssetId || activeApply?.sequence !== sequence) {
         return;
@@ -452,7 +510,7 @@
 
   const resetDevelop = () => {
     const resetSettings = defaultFujiDevelopSettings();
-    const resetProfile = getAsShotFujiProfileSlug(filmMode);
+    const resetProfile = getAsShotFujiProfileSlug(resolvedAsShotFilmMode);
     settings = resetSettings;
     profileSlug = resetProfile;
     selectorOpen = false;
@@ -473,7 +531,9 @@
     cancelPreviewRequest();
     cancelPreviewPreparation();
     if (sourceAsset) {
-      void onPreviewCleared?.(sourceAsset.id);
+      clearDisplayedPreview(sourceAsset.id);
+    } else {
+      resetDisplayedPreview();
     }
   });
 </script>
@@ -531,7 +591,7 @@
           <p class="truncate text-sm font-medium text-immich-fg dark:text-immich-dark-fg">{selectedGraphic.label}</p>
           <p class="truncate text-xs text-immich-fg/60 dark:text-immich-dark-fg/60">
             {$t('fuji_develop_as_shot', {
-              values: { simulation: getFilmSimulationBySlug(getAsShotFujiProfileSlug(filmMode)).label },
+              values: { simulation: getFilmSimulationBySlug(getAsShotFujiProfileSlug(resolvedAsShotFilmMode)).label },
             })}
           </p>
         </div>

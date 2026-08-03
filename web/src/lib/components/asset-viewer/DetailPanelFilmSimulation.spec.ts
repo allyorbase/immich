@@ -157,15 +157,14 @@ describe('DetailPanelFilmSimulation', () => {
     expect(prepareFujiDevelopPreview).not.toHaveBeenCalled();
   });
 
-  it('loads the recipe from the exact server-mapped JPEG while keeping the RAW banner immutable', async () => {
+  it('keeps a selected RAW banner on its own EXIF even when a mapped edit exists', async () => {
     const raw = rawAsset();
-    const ordinaryJpeg = assetFactory.build({ id: 'ordinary-id', originalFileName: 'ordinary.jpg' });
     const editJpeg = assetFactory.build({ id: 'edit-id', originalFileName: 'anything-at-all.jpg' });
     vi.mocked(getAssetEdits).mockResolvedValue({ assetId: editJpeg.id, edits: [editAction('reala-ace-v2')] });
 
     const { baseElement, findByText, findByTestId } = render(DetailPanelFilmSimulation, {
       filmMode: 'Classic Chrome',
-      asset: ordinaryJpeg,
+      asset: raw,
       sourceAsset: raw,
       isOwner: true,
     });
@@ -173,11 +172,130 @@ describe('DetailPanelFilmSimulation', () => {
     expect(await findByTestId('fuji-raw-editor')).toBeTruthy();
     expect(await findByText('REALA ACE')).toBeTruthy();
     expect(getAssetEdits).toHaveBeenCalledOnce();
-    expect(getAssetEdits).toHaveBeenCalledWith({ id: ordinaryJpeg.id });
+    expect(getAssetEdits).toHaveBeenCalledWith({ id: raw.id });
     expect(prepareFujiDevelopPreview).toHaveBeenCalledWith({ sourceAssetId: raw.id, signal: expect.any(AbortSignal) });
     const figure = baseElement.querySelector('[data-testid="film-simulation-graphic"]');
     expect(figure?.querySelector(':scope .classic-chrome-monogram')?.textContent).toBe('CC');
     expect(figure?.querySelector('title')?.textContent).toBe('Classic Chrome');
+  });
+
+  it('keeps an ordinary JPEG banner on the filmMode passed for that selected asset', async () => {
+    const raw = rawAsset();
+    const ordinaryJpeg = assetFactory.build({ id: 'ordinary-id', originalFileName: 'ordinary.jpg' });
+    vi.mocked(getAssetEdits).mockResolvedValue({ assetId: 'edit-id', edits: [editAction('reala-ace-v2')] });
+
+    const { baseElement, findByText, getByTestId } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Velvia/Vivid',
+      asShotFilmMode: 'Classic Chrome',
+      asset: ordinaryJpeg,
+      sourceAsset: raw,
+      isOwner: true,
+    });
+
+    expect(await findByText('REALA ACE')).toBeTruthy();
+    expect(await findByText('As shot: CLASSIC CHROME')).toBeTruthy();
+    const figure = baseElement.querySelector('[data-testid="film-simulation-graphic"]');
+    expect(figure?.querySelector('title')?.textContent).toBe('Velvia/Vivid');
+
+    await waitFor(() => expect(getByTestId('fuji-develop-reset')).not.toBeDisabled());
+    await fireEvent.click(getByTestId('fuji-develop-reset'));
+    await waitFor(() => expect(renderFujiDevelopPreview).toHaveBeenCalledOnce());
+    expect(vi.mocked(renderFujiDevelopPreview).mock.calls[0][0]).toMatchObject({
+      edits: [
+        {
+          action: 'fuji_develop',
+          parameters: { profileSlug: 'classic-chrome' },
+        },
+      ],
+    });
+  });
+
+  it('shows the published recipe for the exact mapped Fuji edit JPEG', async () => {
+    const raw = rawAsset();
+    const editJpeg = assetFactory.build({ id: 'edit-id', originalFileName: 'developed.jpg' });
+    vi.mocked(getAssetEdits).mockResolvedValue({ assetId: editJpeg.id, edits: [editAction('reala-ace-v2')] });
+
+    const { baseElement } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: editJpeg,
+      sourceAsset: raw,
+      isOwner: true,
+    });
+
+    await waitFor(() =>
+      expect(
+        baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent,
+      ).toBe('REALA ACE'),
+    );
+  });
+
+  it('reverts a displayed preview banner when a later preview fails', async () => {
+    const raw = rawAsset();
+    const onPreviewed = vi.fn();
+    const onPreviewCleared = vi.fn();
+    const { baseElement, getByRole, getByText } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: raw,
+      sourceAsset: raw,
+      isOwner: true,
+      onPreviewed,
+      onPreviewCleared,
+    });
+
+    await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
+    await fireEvent.click(getByRole('button', { name: 'Choose' }));
+    await fireEvent.click(getByText('Velvia / Vivid'));
+    await waitFor(() =>
+      expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe(
+        'Velvia / Vivid',
+      ),
+    );
+
+    vi.mocked(renderFujiDevelopPreview).mockRejectedValueOnce(new Error('preview failed'));
+    await fireEvent.click(getByRole('button', { name: 'Choose' }));
+    await fireEvent.click(getByText('REALA ACE'));
+
+    await waitFor(() => expect(onPreviewCleared).toHaveBeenCalledWith(raw.id));
+    await waitFor(() =>
+      expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe(
+        'Classic Chrome',
+      ),
+    );
+  });
+
+  it('drops the last displayed preview banner when the selected asset changes', async () => {
+    const raw = rawAsset();
+    const nextRaw = rawAsset('next-raw-id', 'Nostalgic Neg.');
+    const onPreviewed = vi.fn();
+    const { baseElement, getByRole, getByText, rerender } = render(DetailPanelFilmSimulation, {
+      filmMode: 'Classic Chrome',
+      asset: raw,
+      sourceAsset: raw,
+      isOwner: true,
+      onPreviewed,
+    });
+
+    await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
+    await fireEvent.click(getByRole('button', { name: 'Choose' }));
+    await fireEvent.click(getByText('Velvia / Vivid'));
+    await waitFor(() =>
+      expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe(
+        'Velvia / Vivid',
+      ),
+    );
+
+    await rerender({
+      filmMode: 'Nostalgic Neg.',
+      asset: nextRaw,
+      sourceAsset: nextRaw,
+      isOwner: true,
+      onPreviewed,
+    });
+    await waitFor(() =>
+      expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe(
+        'Nostalgic Neg.',
+      ),
+    );
   });
 
   it('keeps editing available when an older sidecar cannot prepare a warm cache', async () => {
@@ -199,9 +317,15 @@ describe('DetailPanelFilmSimulation', () => {
     const raw = rawAsset();
     const onDeveloped = vi.fn();
     const onPreviewed = vi.fn();
+    let resolvePreview!: (result: Awaited<ReturnType<typeof renderFujiDevelopPreview>>) => void;
+    vi.mocked(renderFujiDevelopPreview).mockReturnValue(
+      new Promise((resolve) => {
+        resolvePreview = resolve;
+      }),
+    );
     setReadyEvent(raw.id, 'edit-id');
 
-    const { findByTestId, getByRole, getByText } = render(DetailPanelFilmSimulation, {
+    const { baseElement, findByTestId, getByRole, getByText } = render(DetailPanelFilmSimulation, {
       filmMode: 'Classic Chrome',
       asset: raw,
       sourceAsset: raw,
@@ -217,6 +341,9 @@ describe('DetailPanelFilmSimulation', () => {
 
     await waitFor(() => expect(renderFujiDevelopPreview).toHaveBeenCalledOnce());
     expect(editAsset).not.toHaveBeenCalled();
+    expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe(
+      'Classic Chrome',
+    );
     expect(vi.mocked(renderFujiDevelopPreview).mock.calls[0][0]).toMatchObject({
       sourceAssetId: raw.id,
       edits: [
@@ -226,9 +353,21 @@ describe('DetailPanelFilmSimulation', () => {
         },
       ],
     });
+    resolvePreview({
+      sourceAssetId: raw.id,
+      blob: new Blob(['preview'], { type: 'image/jpeg' }),
+      width: 1440,
+      height: 960,
+      recipeRevision: 'a'.repeat(64),
+    });
     await waitFor(() =>
       expect(onPreviewed).toHaveBeenCalledWith(
         expect.objectContaining({ sourceAssetId: raw.id, width: 1440, height: 960 }),
+      ),
+    );
+    await waitFor(() =>
+      expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe(
+        'Velvia / Vivid',
       ),
     );
 
@@ -246,6 +385,11 @@ describe('DetailPanelFilmSimulation', () => {
       },
     });
     await waitFor(() => expect(onDeveloped).toHaveBeenCalledWith({ sourceAssetId: raw.id, editAssetId: 'edit-id' }));
+    await waitFor(() =>
+      expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe(
+        'Classic Chrome',
+      ),
+    );
   });
 
   it('debounces level changes into a preview without publishing an edit JPEG', async () => {

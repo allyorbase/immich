@@ -172,6 +172,83 @@ describe(AssetRepository.name, () => {
       ).resolves.toEqual([]);
     });
 
+    it('persists the canonical film mode when first publishing a dedicated Fuji JPEG', async () => {
+      const { ctx, sut } = setup();
+      const { user } = await ctx.newUser();
+      const { asset: source } = await ctx.newAsset({ ownerId: user.id, originalFileName: 'DXT00001.RAF' });
+      const editAssetId = factory.uuid();
+      const pendingEdits: PersistedAssetEditActionItem[] = [
+        {
+          id: factory.uuid(),
+          action: AssetEditAction.FujiDevelop,
+          parameters: {
+            profileSlug: FujiProfileSlug.AcrosRFilter,
+            processModel: FujiDevelopProcessModel.LightroomPv2012IndependentV6,
+            exposure: 0,
+            contrast: 0,
+            highlights: 0,
+            shadows: 0,
+            whites: 0,
+            blacks: 0,
+            temperature: null,
+            tint: null,
+            vibrance: 0,
+            saturation: 0,
+          },
+        },
+      ];
+      const revision = getAssetEditRevision(pendingEdits);
+      await ctx.database
+        .insertInto('fuji_edit_asset')
+        .values({
+          sourceAssetId: source.id,
+          editAssetId,
+          pendingEdits,
+          requestedRevision: revision,
+          publishedRevision: null,
+          status: 'pending',
+          lastError: null,
+        })
+        .execute();
+
+      const pathFor = (type: AssetFileType) => `/data/thumbs/${editAssetId}_${type}_fuji_${revision}_edited.jpeg`;
+      const files = [AssetFileType.FullSize, AssetFileType.Preview, AssetFileType.Thumbnail].map((type) => ({
+        assetId: editAssetId,
+        type,
+        path: pathFor(type),
+        isEdited: true,
+        isProgressive: false,
+        isTransparent: false,
+      }));
+      const reservedFujiPaths = files.map(({ path }) => path);
+      await sut.reserveFujiRenderOutputs(editAssetId, reservedFujiPaths, new Date(Date.now() + 60_000));
+
+      await expect(
+        sut.publishFujiEditIfCurrent({
+          sourceAssetId: source.id,
+          editAssetId,
+          expectedRevision: revision,
+          originalFileName: 'DXT00001.fuji-edit.jpg',
+          fileSizeInByte: 12_345,
+          checksum: Buffer.from('new dedicated Fuji JPEG checksum'),
+          files,
+          reservedFujiPaths,
+          thumbhash: factory.buffer(),
+          filmMode: 'ACROS+R Filter',
+          width: 100,
+          height: 100,
+        }),
+      ).resolves.toMatchObject({ committed: true });
+
+      await expect(
+        ctx.database
+          .selectFrom('asset_exif')
+          .select('filmMode')
+          .where('assetId', '=', editAssetId)
+          .executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ filmMode: 'ACROS+R Filter' });
+    });
+
     it('dissolves an old stack that would have one member after moving a dedicated Fuji JPEG', async () => {
       const { ctx, sut } = setup();
       const { user } = await ctx.newUser();
@@ -247,6 +324,7 @@ describe(AssetRepository.name, () => {
           files,
           reservedFujiPaths,
           thumbhash: factory.buffer(),
+          filmMode: 'Nostalgic Neg.',
           width: 100,
           height: 100,
         }),
@@ -266,6 +344,13 @@ describe(AssetRepository.name, () => {
       await expect(
         ctx.database.selectFrom('asset').select('stackId').where('id', '=', editAssetId).executeTakeFirstOrThrow(),
       ).resolves.toEqual({ stackId: currentStack.id });
+      await expect(
+        ctx.database
+          .selectFrom('asset_exif')
+          .select('filmMode')
+          .where('assetId', '=', editAssetId)
+          .executeTakeFirstOrThrow(),
+      ).resolves.toEqual({ filmMode: 'Nostalgic Neg.' });
       await expect(
         ctx.database
           .selectFrom('fuji_cleanup_outbox')
