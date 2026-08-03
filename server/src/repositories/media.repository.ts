@@ -495,38 +495,46 @@ export class MediaRepository {
 
     // Keep original groups (including the Fujifilm MakerNote block) instead of
     // flattening the RAF metadata into ExifTool's preferred JPEG groups.
-    await exiftool.write(outputPath, {}, {
-      ignoreMinorErrors: true,
-      writeArgs: [
-        '-TagsFromFile',
-        sourcePath,
-        '-all:all',
-        // The rendered JPEG's COM marker binds otherwise identical pixels to
-        // their generated Immich asset. Never replace it with a source comment.
-        '--Comment',
-        // The renderer emits sRGB; retaining a source profile would make the
-        // copied metadata contradict the output pixels.
-        '--ICC_Profile',
-        '-overwrite_original',
-      ],
-    });
+    await exiftool.write(
+      outputPath,
+      {},
+      {
+        ignoreMinorErrors: true,
+        writeArgs: [
+          '-TagsFromFile',
+          sourcePath,
+          '-all:all',
+          // The rendered JPEG's COM marker binds otherwise identical pixels to
+          // their generated Immich asset. Never replace it with a source comment.
+          '--Comment',
+          // The renderer emits sRGB; retaining a source profile would make the
+          // copied metadata contradict the output pixels.
+          '--ICC_Profile',
+          '-overwrite_original',
+        ],
+      },
+    );
 
     // Use fully qualified raw tag names. A combined copy-and-override command
     // leaves the source MakerNote value in place, so this must remain a second
     // ExifTool write after the source metadata has landed.
-    await exiftool.write(outputPath, {}, {
-      ignoreMinorErrors: true,
-      writeArgs: [
-        `-FujiFilm:FilmMode#=${metadata.filmModeCode}`,
-        `-FujiFilm:Saturation#=${metadata.saturationCode}`,
-        '-IFD0:Orientation#=1',
-        '-IFD1:Orientation#=1',
-        `-ExifIFD:ExifImageWidth=${width}`,
-        `-ExifIFD:ExifImageHeight=${height}`,
-        '-ExifIFD:ColorSpace#=1',
-        '-overwrite_original',
-      ],
-    });
+    await exiftool.write(
+      outputPath,
+      {},
+      {
+        ignoreMinorErrors: true,
+        writeArgs: [
+          `-FujiFilm:FilmMode#=${metadata.filmModeCode}`,
+          `-FujiFilm:Saturation#=${metadata.saturationCode}`,
+          '-IFD0:Orientation#=1',
+          '-IFD1:Orientation#=1',
+          `-ExifIFD:ExifImageWidth=${width}`,
+          `-ExifIFD:ExifImageHeight=${height}`,
+          '-ExifIFD:ColorSpace#=1',
+          '-overwrite_original',
+        ],
+      },
+    );
   }
 
   async prepareFujiPreview(request: FujiPrepareRequest, cancellation?: AbortSignal): Promise<FujiPrepareResponse> {

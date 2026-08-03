@@ -7,13 +7,13 @@ import { ImageFormat, SourceType } from 'src/enum';
 import { LoggingRepository } from 'src/repositories/logging.repository';
 import { BoundingBox } from 'src/repositories/machine-learning.repository';
 import {
+  FUJI_PROFILE_METADATA,
   FujiPrepareRequest,
   FujiPreviewHeader,
   FujiPreviewQueueFullError,
   FujiPreviewRequest,
   FujiRenderRequest,
   FujiRenderSupersededError,
-  FUJI_PROFILE_METADATA,
   MediaRepository,
 } from 'src/repositories/media.repository';
 import { checkFaceVisibility, checkOcrVisibility } from 'src/utils/editor';
@@ -168,17 +168,15 @@ describe(MediaRepository.name, () => {
         height: 5152,
       });
 
-      expect(write).toHaveBeenNthCalledWith(1, outputPath, {}, {
-        ignoreMinorErrors: true,
-        writeArgs: [
-          '-TagsFromFile',
-          sourcePath,
-          '-all:all',
-          '--Comment',
-          '--ICC_Profile',
-          '-overwrite_original',
-        ],
-      });
+      expect(write).toHaveBeenNthCalledWith(
+        1,
+        outputPath,
+        {},
+        {
+          ignoreMinorErrors: true,
+          writeArgs: ['-TagsFromFile', sourcePath, '-all:all', '--Comment', '--ICC_Profile', '-overwrite_original'],
+        },
+      );
       expect(write).toHaveBeenNthCalledWith(
         2,
         outputPath,

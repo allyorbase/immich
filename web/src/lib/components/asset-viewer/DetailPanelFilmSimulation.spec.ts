@@ -223,9 +223,7 @@ describe('DetailPanelFilmSimulation', () => {
     });
 
     await waitFor(() =>
-      expect(
-        baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent,
-      ).toBe('REALA ACE'),
+      expect(baseElement.querySelector('[data-testid="film-simulation-graphic"] title')?.textContent).toBe('REALA ACE'),
     );
   });
 
