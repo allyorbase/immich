@@ -643,7 +643,7 @@ mod tests {
                     full_mosaic_size: [width, height],
                     xtrans_phase_shift: [0, 0],
                     shifted_xtrans: [[0; 6]; 6],
-                    shifted_xtrans_absolute: [[0; 6]; 6],
+                    xtrans_absolute: [[0; 6]; 6],
                 },
                 orientation: OutputOrientation::Native,
                 half_size: false,

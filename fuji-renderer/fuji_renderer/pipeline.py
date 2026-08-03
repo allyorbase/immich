@@ -1925,7 +1925,11 @@ def _decode_raf_linear_prophoto(
         postprocess_options: Dict[str, object] = {
             "use_camera_wb": True,
             "no_auto_bright": True,
-            "output_color": rawpy.ColorSpace.ProPhoto,
+            "output_color": (
+                rawpy.ColorSpace.raw
+                if camera_model == "X100VI"
+                else rawpy.ColorSpace.ProPhoto
+            ),
             "gamma": (1.0, 1.0),
             "output_bps": 16,
             "half_size": not full_resolution_demosaic,
@@ -2301,6 +2305,7 @@ def render(
         else None
     )
     metadata = profile.metadata()
+    source_camera_model = parse_raf_metadata(raw_path).camera_model
     lens_geometry_model, lens_vignette_model = _read_default_lens_models(
         raw_path
     )
@@ -2323,16 +2328,23 @@ def render(
                 settings.temperature,
                 settings.tint,
             )
-            correction, correction_manifest = (
-                x_t5_white_balance_forward_matrix_correction(
-                    white_balance_profile,
-                    manifest["as_shot"]["xy"],
-                    manifest["resolved"]["xy"],
+            if source_camera_model == "X100VI":
+                correction = None
+                manifest["relative_forward_matrix_correction"] = {
+                    "status": "not_applicable",
+                    "reason": "x100vi_camera_profile_coordinates",
+                }
+            else:
+                correction, correction_manifest = (
+                    x_t5_white_balance_forward_matrix_correction(
+                        white_balance_profile,
+                        manifest["as_shot"]["xy"],
+                        manifest["resolved"]["xy"],
+                    )
                 )
-            )
-            manifest["relative_forward_matrix_correction"] = (
-                correction_manifest
-            )
+                manifest["relative_forward_matrix_correction"] = (
+                    correction_manifest
+                )
             if not white_balance_resolution:
                 white_balance_correction = correction
                 white_balance_resolution.update(manifest)

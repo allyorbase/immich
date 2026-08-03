@@ -213,7 +213,7 @@ describe('DetailPanelFilmSimulation', () => {
     expect(await findByTestId('fuji-develop-levels')).toBeTruthy();
     await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
     await fireEvent.click(getByRole('button', { name: 'Choose' }));
-    await fireEvent.click(getByText('Velvia'));
+    await fireEvent.click(getByText('Velvia / Vivid'));
 
     await waitFor(() => expect(renderFujiDevelopPreview).toHaveBeenCalledOnce());
     expect(editAsset).not.toHaveBeenCalled();
@@ -290,7 +290,7 @@ describe('DetailPanelFilmSimulation', () => {
 
     await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
     await fireEvent.click(getByRole('button', { name: 'Choose' }));
-    await fireEvent.click(getByText('Velvia'));
+    await fireEvent.click(getByText('Velvia / Vivid'));
     await fireEvent.click(getByRole('button', { name: 'Render full resolution' }));
 
     await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());
@@ -315,7 +315,7 @@ describe('DetailPanelFilmSimulation', () => {
 
     await waitFor(() => expect(getByRole('button', { name: 'Choose' })).not.toBeDisabled());
     await fireEvent.click(getByRole('button', { name: 'Choose' }));
-    await fireEvent.click(getByText('Velvia'));
+    await fireEvent.click(getByText('Velvia / Vivid'));
     await fireEvent.click(getByRole('button', { name: 'Render full resolution' }));
 
     await waitFor(() => expect(editAsset).toHaveBeenCalledOnce());

@@ -53,7 +53,7 @@ const graphic = (
  */
 export const FUJI_FILM_SIMULATIONS: readonly FilmSimulationGraphic[] = [
   graphic('provia-standard', 'PROVIA', 'provia', 'provia'),
-  graphic('velvia-vivid', 'Velvia', 'velvia', 'velvia'),
+  graphic('velvia-vivid', 'Velvia / Vivid', 'velvia', 'velvia'),
   graphic('astia-soft', 'ASTIA', 'astia', 'astia'),
   graphic('classic-chrome', 'CLASSIC CHROME', 'classic-chrome'),
   graphic('reala-ace-v2', 'REALA ACE', 'reala-ace', 'realaAce'),

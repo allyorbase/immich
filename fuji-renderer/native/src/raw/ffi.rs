@@ -340,7 +340,7 @@ impl Context<'_> {
         data.sizes.image_width = width;
         data.sizes.image_height = height;
         data.image_parameters.xtrans = plan.shifted_xtrans;
-        data.image_parameters.xtrans_absolute = plan.shifted_xtrans_absolute;
+        data.image_parameters.xtrans_absolute = plan.xtrans_absolute;
         Ok(())
     }
 

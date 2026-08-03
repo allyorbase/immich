@@ -47,7 +47,8 @@ use crate::preview_cache::{
 use crate::profiles::ProfileBundle;
 use crate::raf::{parse_raf_metadata, parse_raf_multi_raw, MultiRawContainer};
 use crate::raw::{
-    DecodeMetadata, DecodeOptions, DecodedRaw, InstalledLibRaw, OutputOrientation, WhiteBalance,
+    uses_camera_profile_coordinates, DecodeMetadata, DecodeOptions, DecodedRaw, InstalledLibRaw,
+    OutputOrientation, WhiteBalance,
 };
 use crate::source::{DevelopedLinearSource, PreparedRawSource};
 use crate::white_balance::{
@@ -57,6 +58,18 @@ use crate::white_balance::{
 
 const FULL_SIZE_QUALITY: u8 = 95;
 const OUTPUT_MODE: u32 = 0o664;
+
+fn warm_preview_decoder_contract(
+    camera_model: &str,
+    mut decoder_fingerprint: String,
+) -> (String, CacheColorSpace) {
+    if uses_camera_profile_coordinates(camera_model) {
+        decoder_fingerprint.push_str(";output-color-0");
+        (decoder_fingerprint, CacheColorSpace::CameraLinear)
+    } else {
+        (decoder_fingerprint, CacheColorSpace::LinearProphotoD50)
+    }
+}
 
 #[derive(Debug)]
 pub struct StagedCommit {
@@ -517,6 +530,12 @@ impl NativeRenderer {
             inspection.libraw_library_sha256
         );
         let camera_model = inspection.identified_camera.normalized_model.as_str();
+        // Invalidate X100VI caches created before its Lightroom-matching
+        // output_color=0 contract. Keep both the semantic field and a
+        // human-readable fingerprint marker so cache metadata explains why
+        // an old yellow frame cannot be reused. X-T5 retains its exact key.
+        let (decoder_fingerprint, cache_color_space) =
+            warm_preview_decoder_contract(camera_model, decoder_fingerprint);
         let key = CacheIdentity {
             source_checksum,
             camera_model,
@@ -531,7 +550,7 @@ impl NativeRenderer {
             algorithm_version: WARM_PREVIEW_ALGORITHM_VERSION,
             lens_policy_version: WARM_PREVIEW_LENS_POLICY_VERSION,
             preserve_highlight_headroom: true,
-            color_space: CacheColorSpace::LinearProphotoD50,
+            color_space: cache_color_space,
         }
         .key()
         .context("cannot construct interactive-preview cache identity")?;
@@ -1408,12 +1427,26 @@ impl NativeRenderer {
             settings.tint.map(f64::from),
         )
         .context("cannot resolve Temperature/Tint")?;
-        let correction =
-            relative_forward_matrix_correction(&dcp, resolution.as_shot_xy, resolution.resolved_xy)
-                .context("cannot resolve Temperature/Tint ForwardMatrix")?;
+        // X100VI samples stay in camera-profile coordinates through the DCP
+        // stage.  Its requested LibRaw multipliers are still applied before
+        // demosaic (or approximated by gain ratios for a warm preview), but
+        // the X-T5-specific ProPhoto ForwardMatrix compensation must not be
+        // applied afterward.
+        let correction = if uses_camera_profile_coordinates(camera_model) {
+            None
+        } else {
+            Some(
+                relative_forward_matrix_correction(
+                    &dcp,
+                    resolution.as_shot_xy,
+                    resolution.resolved_xy,
+                )
+                .context("cannot resolve Temperature/Tint ForwardMatrix")?,
+            )
+        };
         Ok((
             WhiteBalance::User(resolution.libraw_user_multipliers),
-            Some(correction),
+            correction,
         ))
     }
 
@@ -1994,6 +2027,73 @@ mod tests {
 
     use super::*;
 
+    fn preview_cache_identity<'a>(
+        checksum: &'a str,
+        camera_model: &'a str,
+        decoder_fingerprint: &'a str,
+        color_space: CacheColorSpace,
+    ) -> CacheIdentity<'a> {
+        CacheIdentity {
+            source_checksum: checksum,
+            camera_model,
+            raw_width: 7_872,
+            raw_height: 5_196,
+            active_left: 12,
+            active_top: 21,
+            active_width: 7_728,
+            active_height: 5_152,
+            max_long_edge: 2_048,
+            decoder_fingerprint,
+            algorithm_version: WARM_PREVIEW_ALGORITHM_VERSION,
+            lens_policy_version: WARM_PREVIEW_LENS_POLICY_VERSION,
+            preserve_highlight_headroom: true,
+            color_space,
+        }
+    }
+
+    #[test]
+    fn x100vi_camera_color_contract_invalidates_only_its_warm_cache() {
+        let checksum = "a".repeat(64);
+        let base_fingerprint = "rawpy-0.21.0;libraw-0.21.2;sha256-pinned";
+        let old_x100vi = preview_cache_identity(
+            &checksum,
+            "X100VI",
+            base_fingerprint,
+            CacheColorSpace::LinearProphotoD50,
+        )
+        .key()
+        .expect("old X100VI key");
+        let (x100vi_fingerprint, x100vi_space) =
+            warm_preview_decoder_contract("X100VI", base_fingerprint.to_owned());
+        let new_x100vi =
+            preview_cache_identity(&checksum, "X100VI", &x100vi_fingerprint, x100vi_space)
+                .key()
+                .expect("new X100VI key");
+        assert_eq!(
+            x100vi_fingerprint,
+            format!("{base_fingerprint};output-color-0")
+        );
+        assert_eq!(x100vi_space, CacheColorSpace::CameraLinear);
+        assert_ne!(old_x100vi, new_x100vi);
+
+        let old_x_t5 = preview_cache_identity(
+            &checksum,
+            "X-T5",
+            base_fingerprint,
+            CacheColorSpace::LinearProphotoD50,
+        )
+        .key()
+        .expect("old X-T5 key");
+        let (x_t5_fingerprint, x_t5_space) =
+            warm_preview_decoder_contract("X-T5", base_fingerprint.to_owned());
+        let new_x_t5 = preview_cache_identity(&checksum, "X-T5", &x_t5_fingerprint, x_t5_space)
+            .key()
+            .expect("new X-T5 key");
+        assert_eq!(x_t5_fingerprint, base_fingerprint);
+        assert_eq!(x_t5_space, CacheColorSpace::LinearProphotoD50);
+        assert_eq!(old_x_t5, new_x_t5);
+    }
+
     #[test]
     fn optionally_validates_mraw_auxiliary_decode_contract() {
         let (Some(raw_path), Some(library_path)) = (
@@ -2073,7 +2173,7 @@ mod tests {
                     full_mosaic_size: [7_872, 5_196],
                     xtrans_phase_shift: [0, 3],
                     shifted_xtrans: [[0; 6]; 6],
-                    shifted_xtrans_absolute: [[0; 6]; 6],
+                    xtrans_absolute: [[0; 6]; 6],
                 },
                 orientation: OutputOrientation::Native,
                 half_size: true,

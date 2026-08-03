@@ -30,7 +30,7 @@ pub const PROCESS_MODEL: &str = "lightroom-pv2012-independent-v6";
 // Immich validates rendererVersion as the process-model compatibility key.
 // Keep implementation/release identity separate in rendererRelease.
 pub const RENDERER_VERSION: &str = PROCESS_MODEL;
-pub const RENDERER_RELEASE: &str = "native-warm-preview-v3";
+pub const RENDERER_RELEASE: &str = "native-x100vi-camera-color-v4";
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const FUJI_REQUEST_ID_HEADER: &str = "x-fuji-request-id";
 const FUJI_RECIPE_REVISION_HEADER: &str = "x-fuji-recipe-revision";

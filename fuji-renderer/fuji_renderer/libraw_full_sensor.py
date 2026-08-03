@@ -7,10 +7,10 @@ RAF-declared 12,21 origin and 7728x5152 active dimensions instead. This module
 uses the public LibRaw 0.21 C data layout to replace those geometry fields
 before unpacking, then runs the same installed LibRaw postprocessor.
 
-The 6x6 X-Trans table is expressed in output coordinates. Moving the visible
-origin therefore also requires shifting both LibRaw X-Trans tables by the
-origin delta. Omitting that shift swaps red and blue for the X-T5's 15-row
-vertical origin change.
+LibRaw's relative 6x6 X-Trans table is expressed in output coordinates, so it
+must move with the visible origin. Its absolute X-Trans table remains fixed in
+sensor coordinates because the compressed Fujifilm decoder consumes it
+directly.
 
 This is deliberately conservative:
 
@@ -22,7 +22,10 @@ This is deliberately conservative:
 * no Adobe binary or API is loaded.
 
 The default decode uses LibRaw's half-size mode, matching the existing preview
-pipeline's cost. A full-resolution diagnostic decode is also available.
+pipeline's cost. X-T5 output remains linear ProPhoto; X100VI uses LibRaw's raw
+camera-color coordinates because that is the input contract matching its
+Lightroom camera profiles. A full-resolution diagnostic decode is also
+available.
 """
 
 from __future__ import annotations
@@ -70,6 +73,7 @@ MACHINE_ALIASES = {
 }
 LIBRAW_XTRANS_FILTERS = 9
 LIBRAW_BITMAP_IMAGE = 2
+LIBRAW_CAMERA_COLOR = 0
 LIBRAW_PROPHOTO = 4
 LIBRAW_ADJUST_MAXIMUM_THRESHOLD = 0.0
 # LibRaw mode 0 is its conservative "Clip" policy. Alternate blend and
@@ -376,19 +380,15 @@ def apply_full_sensor_geometry(
         source_origin,
         (left, top),
     )
-    shifted_xtrans_abs = shift_xtrans_for_origin(
-        original_xtrans_abs,
-        source_origin,
-        (left, top),
-    )
-    for name, shifted in (
-        ("xtrans", shifted_xtrans),
-        ("xtrans_abs", shifted_xtrans_abs),
-    ):
-        target = getattr(idata, name)
-        for row in range(6):
-            for column in range(6):
-                target[row][column] = shifted[row][column]
+    for row in range(6):
+        for column in range(6):
+            idata.xtrans[row][column] = shifted_xtrans[row][column]
+
+    # LibRaw's xtrans table is relative to the active origin. xtrans_abs is
+    # fixed in absolute sensor coordinates and is consumed directly by the
+    # Fujifilm compressed-RAW decoder, so changing the crop must not shift it.
+    if _table_tuple(idata.xtrans_abs) != original_xtrans_abs:
+        raise RuntimeError("absolute X-Trans layout changed unexpectedly")
 
     sizes.left_margin = left
     sizes.top_margin = top
@@ -665,6 +665,16 @@ def _x_t5_headroom_normalization(source_path: Path) -> Dict[str, object]:
 SUPPORTED_FULL_SENSOR_CAMERA_MODELS = frozenset({"X-T5", "X100VI"})
 
 
+def libraw_output_color_for_camera(camera_model: str) -> int:
+    """Return the validated LibRaw color-coordinate contract per camera."""
+
+    return (
+        LIBRAW_CAMERA_COLOR
+        if camera_model == "X100VI"
+        else LIBRAW_PROPHOTO
+    )
+
+
 def decode_fuji_full_active(
     raw_path: Path,
     *,
@@ -799,7 +809,10 @@ def decode_fuji_full_active(
             applied_multipliers = tuple(camera_multipliers)
         for index, value in enumerate(applied_multipliers):
             library.libraw_set_user_mul(context, index, value)
-        library.libraw_set_output_color(context, LIBRAW_PROPHOTO)
+        libraw_output_color = libraw_output_color_for_camera(
+            metadata.camera_model
+        )
+        library.libraw_set_output_color(context, libraw_output_color)
         library.libraw_set_output_bps(context, 16)
         library.libraw_set_gamma(context, 0, 1.0)
         library.libraw_set_gamma(context, 1, 1.0)
@@ -912,7 +925,12 @@ def decode_fuji_full_active(
             ),
         },
         "output": {
-            "space": "linear_prophoto",
+            "space": (
+                "camera_profile_coordinates"
+                if libraw_output_color == LIBRAW_CAMERA_COLOR
+                else "linear_prophoto"
+            ),
+            "libraw_output_color": libraw_output_color,
             "bits_per_channel": 16,
             "storage_dtype": str(rgb.dtype),
             "highlight_headroom": headroom_normalization,

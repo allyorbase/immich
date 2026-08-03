@@ -24,7 +24,7 @@ pub struct GeometryPlan {
     pub full_mosaic_size: [u32; 2],
     pub xtrans_phase_shift: [u8; 2],
     pub shifted_xtrans: XtransTable,
-    pub shifted_xtrans_absolute: XtransTable,
+    pub xtrans_absolute: XtransTable,
 }
 
 impl GeometryPlan {
@@ -58,11 +58,6 @@ impl GeometryPlan {
         }
         let shifted_xtrans =
             shift_xtrans_for_origin(&source.xtrans, source.visible_origin, target_origin)?;
-        let shifted_xtrans_absolute = shift_xtrans_for_origin(
-            &source.xtrans_absolute,
-            source.visible_origin,
-            target_origin,
-        )?;
         let phase = [
             phase_delta(source.visible_origin[0], target_origin[0]),
             phase_delta(source.visible_origin[1], target_origin[1]),
@@ -75,7 +70,10 @@ impl GeometryPlan {
             full_mosaic_size: source.full_mosaic_size,
             xtrans_phase_shift: phase,
             shifted_xtrans,
-            shifted_xtrans_absolute,
+            // LibRaw's xtrans table is relative to the active origin, while
+            // xtrans_abs is fixed in absolute sensor coordinates and is also
+            // consumed directly by Fujifilm's compressed-RAW decoder.
+            xtrans_absolute: source.xtrans_absolute,
         })
     }
 }
@@ -155,6 +153,8 @@ mod tests {
         assert_eq!(plan.xtrans_phase_shift, [0, 3]);
         assert_eq!(plan.source_origin, [60, 6]);
         assert_eq!(plan.target_size, [7728, 5152]);
+        assert_eq!(plan.xtrans_absolute, XTRANS);
+        assert_eq!(plan.shifted_xtrans[0], XTRANS[3]);
     }
 
     #[test]

@@ -11,8 +11,9 @@ use super::camera_linear::camera_to_linear_prophoto_matrix;
 use super::ffi::Api;
 use super::geometry::GeometryPlan;
 use super::{
-    CameraLinearOptions, CameraLinearRaw, DecodeMetadata, DecodeOptions, DecodedRaw,
-    HeadroomNormalization, OutputOrientation, RawDecodeError, RawInspection, WhiteBalance,
+    uses_camera_profile_coordinates, CameraLinearOptions, CameraLinearRaw, DecodeMetadata,
+    DecodeOptions, DecodedRaw, HeadroomNormalization, OutputOrientation, RawDecodeError,
+    RawInspection, WhiteBalance,
 };
 
 pub const SUPPORTED_LIBRAW_VERSION: [u32; 3] = [0, 21, 2];
@@ -327,7 +328,16 @@ impl InstalledLibRaw {
         }
         let camera_white_balance = validate_white_balance(context.camera_multipliers())?;
         let applied_white_balance = applied_override.unwrap_or(camera_white_balance);
-        context.configure_color(applied_white_balance);
+        // Lightroom's X100VI camera profiles consume LibRaw's raw camera-color
+        // coordinates directly.  Applying LibRaw's generic ProPhoto matrix
+        // first produces the severe yellow cast seen in the live preview.  The
+        // X-T5 profiles were calibrated against the existing ProPhoto decode,
+        // so keep that path byte-for-byte unchanged.
+        if uses_camera_profile_coordinates(&raf.camera_model) {
+            context.configure_camera_color(applied_white_balance);
+        } else {
+            context.configure_color(applied_white_balance);
+        }
         let processed = context.process()?;
         let actual_size = processed.dimensions()?;
         let scale = if options.half_size { 2 } else { 1 };
@@ -1051,68 +1061,59 @@ mod tests {
         let direct_elapsed = direct_started.elapsed();
         let direct_hash = pixel_sha256(&direct.pixels);
 
-        let matrix_oracle = decoder
+        let camera_oracle_started = Instant::now();
+        let camera_oracle = decoder
             .decode_camera_color(
                 &raw_path,
                 CameraLinearOptions::default(),
                 direct.metadata.camera_white_balance,
             )
             .expect("as-shot X100VI camera-color decode");
-        let matrix_transform = matrix_oracle
-            .transform([1.0; 4])
-            .expect("construct X100VI matrix-only transform");
-        let mut matrix_reconstructed = vec![0_u16; matrix_oracle.pixels.len()];
-        matrix_transform
-            .write_prophoto_u16(&matrix_oracle.pixels, &mut matrix_reconstructed)
-            .expect("apply X100VI camera-to-ProPhoto matrix");
-        let matrix_difference = code_difference(&direct.pixels, &matrix_reconstructed);
-        drop(matrix_reconstructed);
-        drop(matrix_oracle);
+        let camera_oracle_elapsed = camera_oracle_started.elapsed();
+        assert_eq!(
+            [camera_oracle.width, camera_oracle.height],
+            [direct.width, direct.height]
+        );
+        assert_eq!(camera_oracle.pixels, direct.pixels);
 
-        let camera_started = Instant::now();
-        let camera = decoder
-            .decode_camera_linear(&raw_path, CameraLinearOptions::default())
-            .expect("neutral X100VI half decode");
-        let camera_elapsed = camera_started.elapsed();
-        let camera_hash = pixel_sha256(&camera.pixels);
-        assert_eq!([camera.width, camera.height], [direct.width, direct.height]);
-        let transform = camera
-            .transform(inspection.camera_white_balance)
-            .expect("construct X100VI as-shot transform");
-        let mut reconstructed = vec![0_u16; camera.pixels.len()];
-        let transform_started = Instant::now();
-        transform
-            .write_prophoto_u16(&camera.pixels, &mut reconstructed)
-            .expect("reconstruct X100VI ProPhoto");
-        let transform_elapsed = transform_started.elapsed();
-        let residual = code_difference(&direct.pixels, &reconstructed);
+        // A user-selected WB must retain the same output_color=0 coordinates
+        // while LibRaw applies the requested gains before X-Trans demosaic.
+        // Exact equivalence with the explicit camera-color oracle catches an
+        // accidental return to the X-T5 output_color=4 path.
+        let custom_white_balance = [720.0, 302.0, 420.0, 0.0];
+        let custom_direct = decoder
+            .decode(
+                &raw_path,
+                DecodeOptions {
+                    white_balance: WhiteBalance::User(custom_white_balance),
+                    ..DecodeOptions::default()
+                },
+            )
+            .expect("decode X100VI custom white balance");
+        let custom_oracle = decoder
+            .decode_camera_color(
+                &raw_path,
+                CameraLinearOptions::default(),
+                custom_white_balance,
+            )
+            .expect("decode X100VI custom-WB camera-color oracle");
+        assert_eq!(
+            custom_direct.metadata.applied_white_balance,
+            custom_white_balance
+        );
+        assert_eq!(custom_direct.pixels, custom_oracle.pixels);
+        assert!(custom_direct.pixels.iter().any(|value| *value > 0));
         eprintln!(
-            "X100VI camera-linear half experiment: dimensions={}x{}, WB={:?}, direct={direct_elapsed:?}, neutral_decode={camera_elapsed:?}, tile_transform={transform_elapsed:?}, VmHWM={:?}, direct_sha256={direct_hash}, camera_sha256={camera_hash}, matrix_MAE={:.6}, matrix_p99={}, matrix_max={}, matrix_exact={:.6}%, neutral_MAE={:.6}, neutral_p99={}, neutral_max={}, neutral_exact={:.6}%, neutral_<=1={:.6}%, neutral_<=2={:.6}%",
+            "X100VI camera-coordinate half validation: dimensions={}x{}, WB={:?}, direct={direct_elapsed:?}, oracle={camera_oracle_elapsed:?}, VmHWM={:?}, direct_sha256={direct_hash}, custom_sha256={}",
             direct.width,
             direct.height,
             inspection.camera_white_balance,
             peak_rss_kib(),
-            matrix_difference.mean_absolute,
-            matrix_difference.p99,
-            matrix_difference.maximum,
-            100.0 * matrix_difference.exact_fraction,
-            residual.mean_absolute,
-            residual.p99,
-            residual.maximum,
-            100.0 * residual.exact_fraction,
-            100.0 * residual.within_one_fraction,
-            100.0 * residual.within_two_fraction,
+            pixel_sha256(&custom_direct.pixels),
         );
-        assert!(
-            matrix_difference.maximum <= 2,
-            "X100VI public LibRaw matrix reconstruction exceeded tolerance: {matrix_difference:?}"
-        );
-        assert!(
-            residual.maximum <= 2 && residual.within_one_fraction < 0.999_99,
-            "X100VI neutral cache must retain its measured non-equivalence classification: {residual:?}"
-        );
-        drop(reconstructed);
-        drop(camera);
+        drop(custom_oracle);
+        drop(custom_direct);
+        drop(camera_oracle);
         drop(direct);
 
         if std::env::var_os("FUJI_TEST_X100VI_FULL").as_deref() != Some("1".as_ref()) {
@@ -1131,35 +1132,70 @@ mod tests {
         let full_direct_elapsed = full_direct_started.elapsed();
         let full_size = [full_direct.width, full_direct.height];
         let full_direct_hash = pixel_sha256(&full_direct.pixels);
-        drop(full_direct);
-
-        let full_camera_started = Instant::now();
-        let full_camera = decoder
-            .decode_camera_linear(
+        let full_oracle_started = Instant::now();
+        let full_oracle = decoder
+            .decode_camera_color(
                 &raw_path,
                 CameraLinearOptions {
                     half_size: false,
                     ..CameraLinearOptions::default()
                 },
+                inspection.camera_white_balance,
             )
-            .expect("neutral X100VI full decode");
-        let full_camera_elapsed = full_camera_started.elapsed();
-        assert_eq!([full_camera.width, full_camera.height], full_size);
-        let full_camera_hash = pixel_sha256(&full_camera.pixels);
-        let row_samples = full_camera.width as usize * 3;
-        let tile_samples = row_samples * usize::min(full_camera.height as usize, 64);
-        let mut transformed_tile = vec![0_u16; tile_samples];
-        full_camera
-            .transform(inspection.camera_white_balance)
-            .expect("construct full X100VI transform")
-            .write_prophoto_u16(&full_camera.pixels[..tile_samples], &mut transformed_tile)
-            .expect("transform full-resolution X100VI tile");
+            .expect("as-shot X100VI full camera-color oracle");
+        let full_oracle_elapsed = full_oracle_started.elapsed();
+        assert_eq!([full_oracle.width, full_oracle.height], full_size);
+        assert_eq!(full_oracle.pixels, full_direct.pixels);
         eprintln!(
-            "X100VI camera-linear full validation: dimensions={}x{}, direct={full_direct_elapsed:?}, neutral_decode={full_camera_elapsed:?}, VmHWM={:?}, direct_sha256={full_direct_hash}, camera_sha256={full_camera_hash}, transformed_64_row_sha256={}",
+            "X100VI camera-coordinate full validation: dimensions={}x{}, direct={full_direct_elapsed:?}, oracle={full_oracle_elapsed:?}, VmHWM={:?}, direct_sha256={full_direct_hash}",
             full_size[0],
             full_size[1],
             peak_rss_kib(),
-            pixel_sha256(&transformed_tile),
+        );
+    }
+
+    #[test]
+    fn optionally_matches_x100vi_blue_scene_golden() {
+        let (Some(raw_path), Some(library_path)) = (
+            std::env::var_os("FUJI_TEST_X100VI_COLOR_RAW"),
+            std::env::var_os("FUJI_TEST_LIBRAW"),
+        ) else {
+            return;
+        };
+        let raw_path = PathBuf::from(raw_path);
+        assert_eq!(
+            raw_path.file_stem().and_then(|value| value.to_str()),
+            Some("_DSF7103"),
+            "X100VI color regression requires the exact _DSF7103 fixture"
+        );
+        let decoder =
+            InstalledLibRaw::load(Path::new(&library_path)).expect("load installed LibRaw");
+        let decoded = decoder
+            .decode(&raw_path, DecodeOptions::default())
+            .expect("decode X100VI blue-scene fixture");
+
+        assert_eq!([decoded.width, decoded.height], [3_864, 2_576]);
+        assert_eq!(
+            decoded.metadata.camera_white_balance,
+            [559.0, 302.0, 511.0, 0.0]
+        );
+        assert_eq!(
+            pixel_sha256(&decoded.pixels),
+            "7e954a42528fff81197da2f72892139e1d62dd1bb820d13b592df1b07fc9ff55"
+        );
+
+        let custom = decoder
+            .decode(
+                &raw_path,
+                DecodeOptions {
+                    white_balance: WhiteBalance::User([720.0, 302.0, 420.0, 0.0]),
+                    ..DecodeOptions::default()
+                },
+            )
+            .expect("decode X100VI blue-scene custom-WB fixture");
+        assert_eq!(
+            pixel_sha256(&custom.pixels),
+            "0d717310591842a317f7d11b6c565b43badd94356eaab1d8303f6030ea92e52a"
         );
     }
 

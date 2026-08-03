@@ -28,6 +28,9 @@ describe('FUJI_FILM_SIMULATIONS', () => {
       'sepia',
     ]);
     expect(new Set(FUJI_FILM_SIMULATION_SLUGS).size).toBe(20);
+    expect(FUJI_FILM_SIMULATIONS.find(({ slug }) => slug === 'velvia-vivid')?.label).toBe(
+      'Velvia / Vivid',
+    );
   });
 });
 

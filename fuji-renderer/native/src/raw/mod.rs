@@ -16,6 +16,14 @@ pub use camera_linear::{
 pub use decoder::{InstalledLibRaw, SUPPORTED_LIBRAW_VERSION, SUPPORTED_RAWPY_VERSION};
 pub use geometry::{shift_xtrans_for_origin, GeometryPlan, GeometrySource, XtransTable};
 
+/// Whether the creative-profile pipeline consumes LibRaw camera-color output.
+///
+/// This is deliberately camera-specific: X-T5 is a validated ProPhoto
+/// contract, while X100VI Lightroom parity requires LibRaw output_color=0.
+pub(crate) fn uses_camera_profile_coordinates(camera_model: &str) -> bool {
+    camera_model == "X100VI"
+}
+
 use std::io;
 use std::path::PathBuf;
 
