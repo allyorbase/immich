@@ -12,6 +12,10 @@ export class WebsocketSupport {
 
   #processPendingChanges = throttle(() => {
     const { add, update, remove } = this.#getPendingChangeBatches();
+    if (this.#timelineManager.refreshStackedFavorites()) {
+      this.#pendingChanges = [];
+      return;
+    }
     if (add.length > 0) {
       this.#timelineManager.upsertAssets(add);
     }
@@ -38,6 +42,7 @@ export class WebsocketSupport {
         this.#addPendingChanges({ type: 'update', values: [toTimelineAsset(asset)] }),
       ),
       websocketEvents.on('on_asset_delete', (id: string) => this.#addPendingChanges({ type: 'delete', values: [id] })),
+      websocketEvents.on('on_asset_stack_update', () => this.#timelineManager.refreshStackedFavorites()),
     );
   }
 

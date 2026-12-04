@@ -1,5 +1,5 @@
 import { AssetOrder, AssetOrderBy, getAssetInfo, getTimeBuckets, type AssetResponseDto } from '@immich/sdk';
-import { clamp, isEqual } from 'lodash-es';
+import { clamp, debounce, isEqual } from 'lodash-es';
 import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import { VirtualScrollManager } from '$lib/managers/VirtualScrollManager/VirtualScrollManager.svelte';
 import { authManager } from '$lib/managers/auth-manager.svelte';
@@ -96,6 +96,21 @@ export class TimelineManager extends VirtualScrollManager {
   #scrollableElement: HTMLElement | undefined = $state();
   #showAssetOwners = new PersistedLocalStorage<boolean>('album-show-asset-owners', false);
   #unsubscribes: Array<() => void> = [];
+  #refreshFavorites = debounce(() => {
+    if (this.isInitialized) {
+      void this.updateOptions(this.#options, true);
+    }
+  }, 100);
+
+  // Individual asset/stack events cannot tell us whether another member still
+  // qualifies. Reload the filtered buckets instead of guessing from the cover.
+  refreshStackedFavorites() {
+    if (!this.#options.withStacked || this.#options.isFavorite === undefined) {
+      return false;
+    }
+    this.#refreshFavorites();
+    return true;
+  }
 
   get showAssetOwners() {
     return this.#showAssetOwners.current;
@@ -273,11 +288,11 @@ export class TimelineManager extends VirtualScrollManager {
     this.updateViewportGeometry(false);
   }
 
-  async updateOptions(options: TimelineManagerOptions) {
+  async updateOptions(options: TimelineManagerOptions, force = false) {
     if (options.deferInit) {
       return;
     }
-    if (this.#options !== TimelineManager.#INIT_OPTIONS && isEqual(this.#options, options)) {
+    if (!force && this.#options !== TimelineManager.#INIT_OPTIONS && isEqual(this.#options, options)) {
       return;
     }
 
@@ -303,6 +318,7 @@ export class TimelineManager extends VirtualScrollManager {
   }
 
   public override destroy() {
+    this.#refreshFavorites.cancel();
     this.disconnect();
     this.isInitialized = false;
 
@@ -377,6 +393,9 @@ export class TimelineManager extends VirtualScrollManager {
   }
 
   upsertAssets(assets: TimelineAsset[]) {
+    if (assets.length > 0 && this.refreshStackedFavorites()) {
+      return;
+    }
     const notUpdated = this.#updateAssets(assets);
     const notExcluded = notUpdated.filter((asset) => !this.isExcluded(asset));
     this.addAssetsUpsertSegments([...notExcluded]);
@@ -614,7 +633,10 @@ export class TimelineManager extends VirtualScrollManager {
   isExcluded(asset: TimelineAsset) {
     return (
       isMismatched(this.#options.visibility, asset.visibility) ||
-      isMismatched(this.#options.isFavorite, asset.isFavorite) ||
+      isMismatched(
+        this.#options.isFavorite,
+        this.#options.withStacked ? (asset.stackIsFavorite ?? asset.isFavorite) : asset.isFavorite,
+      ) ||
       isMismatched(this.#options.isTrashed, asset.isTrashed) ||
       (this.#options.tagId && asset.tags && !asset.tags.includes(this.#options.tagId)) ||
       (this.#options.assetFilter !== undefined && !this.#options.assetFilter.has(asset.id))

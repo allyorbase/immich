@@ -10,6 +10,7 @@ import { ConfigRepository } from 'src/repositories/config.repository';
 import { EventRepository } from 'src/repositories/event.repository';
 import { LoggingRepository } from 'src/repositories/logging.repository';
 import { JobCounts, JobItem, JobOf } from 'src/types';
+import { assetProcessingRetryOptions, isRetryableAssetProcessingJob } from 'src/utils/job-retry';
 import { getKeyByValue, getMethodNames, ImmichStartupError } from 'src/utils/misc';
 
 type JobMapItem = {
@@ -201,18 +202,18 @@ export class JobRepository {
     }
 
     const promises = [];
-    const itemsByQueue = {} as Record<string, (JobItem & { data: any; options: JobsOptions | undefined })[]>;
+    const itemsByQueue = {} as Record<string, (JobItem & { data: any; opts: JobsOptions | undefined })[]>;
     for (const item of items) {
       const queueName = this.getQueueName(item.name);
       const job = {
         name: item.name,
         data: item.data || {},
-        options: this.getJobOptions(item) || undefined,
-      } as JobItem & { data: any; options: JobsOptions | undefined };
+        opts: this.getJobOptions(item) || undefined,
+      } as JobItem & { data: any; opts: JobsOptions | undefined };
 
-      if (job.options?.jobId || job.options?.deduplication) {
+      if (job.opts?.jobId || job.opts?.deduplication) {
         // need to use add() instead of addBulk() for jobId/deduplication to take effect
-        promises.push(this.getQueue(queueName).add(item.name, item.data, job.options));
+        promises.push(this.getQueue(queueName).add(item.name, item.data, job.opts));
       } else {
         itemsByQueue[queueName] ||= [];
         itemsByQueue[queueName].push(job);
@@ -255,6 +256,10 @@ export class JobRepository {
   }
 
   private getJobOptions(item: JobItem): JobsOptions | null {
+    if (isRetryableAssetProcessingJob(item.name)) {
+      return assetProcessingRetryOptions;
+    }
+
     switch (item.name) {
       case JobName.NotifyAlbumUpdate: {
         return {

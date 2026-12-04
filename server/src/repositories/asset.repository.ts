@@ -174,6 +174,34 @@ type UpsertExifOptions = {
 const distinctLocked = <T extends LockableProperty[] | null>(eb: ExpressionBuilder<DB, 'asset_exif'>, columns: T) =>
   sql<T>`nullif(array(select distinct unnest(${eb.ref('asset_exif.lockedProperties')} || ${columns})), '{}')`;
 
+// A collapsed stack belongs in Favorites if any accessible member is favorited.
+// Keep this separate from the primary asset's own isFavorite flag.
+const timelineFavorite = (eb: ExpressionBuilder<DB, 'asset'>, options: TimeBucketOptions) => {
+  const favorite = eb.ref('asset.isFavorite');
+  if (!options.withStacked) {
+    return favorite;
+  }
+
+  return eb.or([
+    favorite,
+    eb.exists(
+      eb
+        .selectFrom('asset as favorite_member')
+        .select('favorite_member.id')
+        .whereRef('favorite_member.stackId', '=', 'asset.stackId')
+        .whereRef('favorite_member.ownerId', '=', 'asset.ownerId')
+        .where('favorite_member.isFavorite', '=', true)
+        .where('favorite_member.deletedAt', options.isTrashed ? 'is not' : 'is', null)
+        .$if(!!options.isTrashed, (qb) => qb.where('favorite_member.status', '!=', AssetStatus.Deleted))
+        .where(
+          'favorite_member.visibility',
+          'in',
+          options.visibility ? [options.visibility] : [AssetVisibility.Timeline, AssetVisibility.Archive],
+        ),
+    ),
+  ]);
+};
+
 const getBoundingCircle = (bbox: BoundingBox) => {
   const { west, south, east, north } = bbox;
   const eastUnwrapped = west <= east ? east : east + 360;
@@ -1598,7 +1626,9 @@ export class AssetRepository {
               .where((eb) => eb.or([eb('asset.stackId', 'is', null), eb(eb.table('stack'), 'is not', null)])),
           )
           .$if(!!options.userIds, (qb) => qb.where('asset.ownerId', '=', anyUuid(options.userIds!)))
-          .$if(options.isFavorite !== undefined, (qb) => qb.where('asset.isFavorite', '=', options.isFavorite!))
+          .$if(options.isFavorite !== undefined, (qb) =>
+            qb.where((eb) => eb(timelineFavorite(eb, options), '=', options.isFavorite!)),
+          )
           .$if(!!options.assetType, (qb) => qb.where('asset.type', '=', options.assetType!))
           .$if(options.isDuplicate !== undefined, (qb) =>
             qb.where('asset.duplicateId', options.isDuplicate ? 'is not' : 'is', null),
@@ -1653,6 +1683,11 @@ export class AssetRepository {
               )
               .as('ratio'),
           ])
+          .$if(!!options.withStacked, (qb) =>
+            qb.select((eb) =>
+              eb.and([timelineFavorite(eb, options), eb('asset.ownerId', '=', auth.user.id)]).as('stackIsFavorite'),
+            ),
+          )
           .$if(!auth.sharedLink || auth.sharedLink.showExif, (qb) =>
             qb.select(['asset_exif.city', 'asset_exif.country']),
           )
@@ -1685,7 +1720,9 @@ export class AssetRepository {
           )
           .$if(!!options.personId, (qb) => hasPeople(qb, [options.personId!]))
           .$if(!!options.userIds, (qb) => qb.where('asset.ownerId', '=', anyUuid(options.userIds!)))
-          .$if(options.isFavorite !== undefined, (qb) => qb.where('asset.isFavorite', '=', options.isFavorite!))
+          .$if(options.isFavorite !== undefined, (qb) =>
+            qb.where((eb) => eb(timelineFavorite(eb, options), '=', options.isFavorite!)),
+          )
           .$if(!!options.withStacked, (qb) =>
             qb
               .where((eb) =>
@@ -1761,7 +1798,10 @@ export class AssetRepository {
             ]),
           )
           .$if(!!options.withStacked, (qb) =>
-            qb.select((eb) => eb.fn.coalesce(eb.fn('json_agg', ['stack']), sql.lit('[]')).as('stack')),
+            qb.select((eb) => [
+              eb.fn.coalesce(eb.fn('json_agg', ['stack']), sql.lit('[]')).as('stack'),
+              eb.fn.coalesce(eb.fn('array_agg', ['stackIsFavorite']), sql.lit('{}')).as('stackIsFavorite'),
+            ]),
           ),
       )
       .selectFrom('agg')

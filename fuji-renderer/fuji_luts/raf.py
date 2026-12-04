@@ -839,6 +839,8 @@ def _mraw_unsigned_rational32(data: bytes, name: str) -> float:
 def _parse_mraw_record(
     record: bytes,
     record_index: int,
+    *,
+    validate_exposure_consistency: bool = True,
 ) -> Dict[str, object]:
     """Parse one fixed-size, tagged Fujifilm M-RAW frame record."""
 
@@ -890,7 +892,7 @@ def _parse_mraw_record(
         payloads[TAG_MRAW_EXPOSURE_AUXILIARY_EV],
         "auxiliary exposure EV",
     )
-    if not math.isclose(
+    if validate_exposure_consistency and not math.isclose(
         exposure_ev,
         exposure_auxiliary_ev,
         rel_tol=0.0,
@@ -956,12 +958,20 @@ def _mraw_frame_compatibility_fingerprint(
     )
 
 
-def parse_raf_multi_raw(path: Path) -> Optional[RAFMultiRaw]:
+def parse_raf_multi_raw(
+    path: Path,
+    *,
+    validate_exposure_consistency: bool = True,
+) -> Optional[RAFMultiRaw]:
     """Parse and strictly validate an optional Fujifilm M-RAW frame table.
 
     Normal single-frame RAFs return ``None``.  A present M-RAW identifier is
     version-gated and fully bounds-checked so corrupt frame offsets are never
-    used as file ranges.
+    used as file ranges. Render/fusion callers retain the default strict
+    radiometric checks. Extraction callers may disable only those checks to
+    preserve frames where camera exposure limits caused the nominal and
+    effective bracket EV tags to differ; all structural bounds and geometry
+    checks remain mandatory.
     """
 
     source_path = Path(path)
@@ -1037,6 +1047,7 @@ def parse_raf_multi_raw(path: Path) -> Optional[RAFMultiRaw]:
                 (index + 1) * FUJI_MRAW_RECORD_STRIDE
             ],
             index,
+            validate_exposure_consistency=validate_exposure_consistency,
         )
         for index in range(frame_count)
     ]
@@ -1117,36 +1128,37 @@ def parse_raf_multi_raw(path: Path) -> Optional[RAFMultiRaw]:
                 "does not match frame zero"
             )
 
-    reference = raw_records[0]
-    if not math.isclose(
-        float(reference["exposure_ev"]),
-        0.0,
-        rel_tol=0.0,
-        abs_tol=1e-12,
-    ):
-        raise RAFFormatError("Fujifilm M-RAW frame zero must declare 0 EV")
-    reference_signal = (
-        float(reference["exposure_seconds"])
-        * int(reference["iso"])
-        / (float(reference["f_number"]) ** 2)
-    )
-    for index, record in enumerate(raw_records):
-        signal = (
-            float(record["exposure_seconds"])
-            * int(record["iso"])
-            / (float(record["f_number"]) ** 2)
-        )
-        measured_ev = math.log2(signal / reference_signal)
+    if validate_exposure_consistency:
+        reference = raw_records[0]
         if not math.isclose(
-            measured_ev,
-            float(record["exposure_ev"]),
+            float(reference["exposure_ev"]),
+            0.0,
             rel_tol=0.0,
-            abs_tol=0.15,
+            abs_tol=1e-12,
         ):
-            raise RAFFormatError(
-                f"Fujifilm M-RAW frame {index} exposure settings disagree "
-                "with its EV tag"
+            raise RAFFormatError("Fujifilm M-RAW frame zero must declare 0 EV")
+        reference_signal = (
+            float(reference["exposure_seconds"])
+            * int(reference["iso"])
+            / (float(reference["f_number"]) ** 2)
+        )
+        for index, record in enumerate(raw_records):
+            signal = (
+                float(record["exposure_seconds"])
+                * int(record["iso"])
+                / (float(record["f_number"]) ** 2)
             )
+            measured_ev = math.log2(signal / reference_signal)
+            if not math.isclose(
+                measured_ev,
+                float(record["exposure_ev"]),
+                rel_tol=0.0,
+                abs_tol=0.15,
+            ):
+                raise RAFFormatError(
+                    f"Fujifilm M-RAW frame {index} exposure settings disagree "
+                    "with its EV tag"
+                )
 
     frames = tuple(
         RAFMultiRawFrame(
@@ -1185,6 +1197,7 @@ def materialize_raf_multi_raw_frame(
     output_path: Path,
     *,
     chunk_bytes: int = 4 * 1024 * 1024,
+    validate_exposure_consistency: bool = True,
 ) -> Dict[str, object]:
     """Build a bounded standalone RAF wrapper for one M-RAW exposure.
 
@@ -1213,7 +1226,10 @@ def materialize_raf_multi_raw_frame(
     ):
         raise ValueError("M-RAW copy chunk size must be a positive integer")
 
-    container = parse_raf_multi_raw(source_path)
+    container = parse_raf_multi_raw(
+        source_path,
+        validate_exposure_consistency=validate_exposure_consistency,
+    )
     if container is None:
         raise RAFFormatError("RAF does not contain a Fujifilm M-RAW table")
     if frame_index >= len(container.frames):

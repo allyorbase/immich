@@ -17,7 +17,7 @@ import {
   type StackResponseDto,
   type UserResponseDto,
 } from '@immich/sdk';
-import { toastManager } from '@immich/ui';
+import { modalManager, toastManager } from '@immich/ui';
 import { DateTime } from 'luxon';
 import { t } from 'svelte-i18n';
 import { get } from 'svelte/store';
@@ -27,9 +27,11 @@ import { downloadManager } from '$lib/managers/download-manager.svelte';
 import { eventManager } from '$lib/managers/event-manager.svelte';
 import { TimelineManager } from '$lib/managers/timeline-manager/timeline-manager.svelte';
 import type { TimelineAsset } from '$lib/managers/timeline-manager/types';
+import IOSDownloadModal from '$lib/modals/IOSDownloadModal.svelte';
 import { downloadBlob, downloadRequest, withError } from '$lib/utils';
 import { getByteUnitString } from '$lib/utils/byte-units';
 import { getFormatter } from '$lib/utils/i18n';
+import { isIOSBrowser } from '$lib/utils/ios-download';
 import { navigate } from '$lib/utils/navigation';
 import { asQueryString } from '$lib/utils/shared-links';
 import { toTimelineAsset } from '$lib/utils/timeline-util';
@@ -113,7 +115,13 @@ export const downloadArchive = async (fileName: string, options: Omit<DownloadIn
         onDownloadProgress: (event) => downloadManager.update(downloadKey, event.loaded),
       });
 
-      downloadBlob(data, archiveName);
+      if (isIOSBrowser()) {
+        await modalManager.show(IOSDownloadModal, {
+          loadFiles: () => Promise.resolve([new File([data], archiveName, { type: 'application/zip' })]),
+        });
+      } else {
+        downloadBlob(data, archiveName);
+      }
     } catch (error) {
       const $t = get(t);
       handleError(error, $t('errors.unable_to_download_files'));

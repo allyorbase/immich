@@ -77,6 +77,10 @@ const TimeBucketAssetResponseSchema = z
     ownerId: z.array(z.string()).describe('Array of owner IDs for each asset'),
     ratio: z.array(z.number()).describe('Array of aspect ratios (width/height) for each asset'),
     isFavorite: z.array(z.boolean()).describe('Array indicating whether each asset is favorited'),
+    stackIsFavorite: z
+      .array(z.boolean())
+      .optional()
+      .describe('Favorite status including accessible stack members, present when withStacked is true'),
     visibility: z
       .array(AssetVisibilitySchema)
       .describe('Array of visibility statuses for each asset (e.g., ARCHIVE, TIMELINE, HIDDEN, LOCKED)'),

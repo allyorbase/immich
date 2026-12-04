@@ -175,6 +175,8 @@ export class TimelineMonth {
   addAssets(bucketAssets: TimeBucketAssetResponseDto, preSorted: boolean) {
     const addContext = new GroupInsertionCache();
     const updatedAt = (bucketAssets as TimeBucketAssetResponseDto & { updatedAt?: string[] }).updatedAt;
+    const stackIsFavorite = (bucketAssets as TimeBucketAssetResponseDto & { stackIsFavorite?: boolean[] })
+      .stackIsFavorite;
     for (let i = 0; i < bucketAssets.id.length; i++) {
       const { localDateTime, fileCreatedAt } = getTimes(
         bucketAssets.fileCreatedAt[i],
@@ -188,6 +190,7 @@ export class TimelineMonth {
         id: bucketAssets.id[i],
         visibility: bucketAssets.visibility[i],
         isFavorite: bucketAssets.isFavorite[i],
+        stackIsFavorite: stackIsFavorite?.[i],
         isImage: bucketAssets.isImage[i],
         isTrashed: bucketAssets.isTrashed[i],
         isVideo: !bucketAssets.isImage[i],

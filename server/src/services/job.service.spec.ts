@@ -2,6 +2,7 @@ import { AssetType, ImmichWorker, JobName, JobStatus, QueueName } from 'src/enum
 import { JobService } from 'src/services/job.service';
 import { JobItem } from 'src/types';
 import { getAssetEditRevision } from 'src/utils/editor';
+import { isRetryableAssetProcessingJob } from 'src/utils/job-retry';
 import { AssetFactory } from 'test/factories/asset.factory';
 import { newUuid } from 'test/small.factory';
 import { newTestService, ServiceMocks } from 'test/utils';
@@ -21,6 +22,29 @@ describe(JobService.name, () => {
   });
 
   describe('onJobRun', () => {
+    it.each([JobName.AssetExtractMetadata, JobName.AssetGenerateThumbnails] as const)(
+      'rejects %s failures so the queue retries, without publishing success or follow-up jobs',
+      async (name) => {
+        const error = Object.assign(new Error('ENOENT: file not found'), { code: 'ENOENT' });
+        const job: JobItem = { name, data: { id: 'asset-1', source: 'upload' } };
+        mocks.job.run.mockRejectedValue(error);
+        await expect(sut.onJobRun(QueueName.ThumbnailGeneration, job)).rejects.toBe(error);
+        expect(mocks.event.emit).toHaveBeenCalledWith('JobError', { job, error });
+        expect(mocks.event.emit).not.toHaveBeenCalledWith('JobSuccess', expect.anything());
+        expect(mocks.event.emit).toHaveBeenCalledWith('JobComplete', QueueName.ThumbnailGeneration, job);
+        expect(mocks.job.queueAll).not.toHaveBeenCalled();
+        expect(mocks.websocket.clientSend).not.toHaveBeenCalled();
+      },
+    );
+
+    it('retries a reported failure and normalizes thrown non-Error values', async () => {
+      const job: JobItem = { name: JobName.AssetGenerateThumbnails, data: { id: 'asset-1' } };
+      mocks.job.run.mockResolvedValueOnce(JobStatus.Failed);
+      await expect(sut.onJobRun(QueueName.ThumbnailGeneration, job)).rejects.toThrow('reported failure');
+      mocks.job.run.mockRejectedValueOnce('file unavailable');
+      await expect(sut.onJobRun(QueueName.ThumbnailGeneration, job)).rejects.toThrow('file unavailable');
+    });
+
     it('should process a successful job', async () => {
       mocks.job.run.mockResolvedValue(JobStatus.Success);
 
@@ -300,7 +324,12 @@ describe(JobService.name, () => {
       it(`should not queue any jobs when ${item.name} fails`, async () => {
         mocks.job.run.mockResolvedValue(JobStatus.Failed);
 
-        await sut.onJobRun(QueueName.BackgroundTask, item);
+        const result = sut.onJobRun(QueueName.BackgroundTask, item);
+        if (isRetryableAssetProcessingJob(item.name)) {
+          await expect(result).rejects.toThrow('reported failure');
+        } else {
+          await result;
+        }
 
         expect(mocks.job.queueAll).not.toHaveBeenCalled();
       });

@@ -186,6 +186,52 @@ describe(MetadataService.name, () => {
       expect(mocks.asset.update).not.toHaveBeenCalled();
     });
 
+    it('does not mark metadata complete or enqueue follow-ups when reading the original fails', async () => {
+      const asset = AssetFactory.create();
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      const error = new Error('ENOENT: original temporarily unavailable');
+      mocks.metadata.readTags.mockReset().mockRejectedValue(error);
+      await expect(sut.handleMetadataExtraction({ id: asset.id, source: 'upload' })).rejects.toBe(error);
+      expect(mocks.metadata.readTags).toHaveBeenCalledWith(asset.originalPath, { throwOnError: true });
+      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+      expect(mocks.asset.update).not.toHaveBeenCalled();
+      expect(mocks.event.emit).not.toHaveBeenCalled();
+    });
+
+    it('recovers missing uploaded-image dimensions from the image header', async () => {
+      const asset = AssetFactory.create();
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mockReadTags({ Orientation: 6 });
+      mocks.media.getImageMetadata.mockResolvedValue({ width: 5844, height: 3896, isTransparent: false });
+      await sut.handleMetadataExtraction({ id: asset.id, source: 'upload' });
+      expect(mocks.media.getImageMetadata).toHaveBeenCalledWith(asset.originalPath);
+      expect(mocks.asset.update).toHaveBeenCalledWith(expect.objectContaining({ width: 3896, height: 5844 }));
+      expect(mocks.asset.upsertJobStatus).toHaveBeenCalledWith({
+        assetId: asset.id,
+        metadataExtractedAt: expect.any(Date),
+      });
+    });
+
+    it('retries an unavailable image header instead of saving empty metadata as successful', async () => {
+      const asset = AssetFactory.create();
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.media.getImageMetadata.mockRejectedValue(new Error('file not found'));
+      await expect(sut.handleMetadataExtraction({ id: asset.id, source: 'upload' })).rejects.toThrow('file not found');
+      expect(mocks.asset.upsertExif).not.toHaveBeenCalled();
+      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+      expect(mocks.event.emit).not.toHaveBeenCalled();
+    });
+
+    it.each([0, -1, NaN])('rejects invalid uploaded-image dimensions (%s)', async (width) => {
+      const asset = AssetFactory.create();
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.media.getImageMetadata.mockResolvedValue({ width, height: 100, isTransparent: false });
+      await expect(sut.handleMetadataExtraction({ id: asset.id, source: 'upload' })).rejects.toThrow(
+        'Cannot determine image dimensions',
+      );
+      expect(mocks.asset.upsertJobStatus).not.toHaveBeenCalled();
+    });
+
     it('should handle a date in a sidecar file', async () => {
       const originalDate = new Date('2023-11-21T16:13:17.517Z');
       const sidecarDate = new Date('2022-01-01T00:00:00.000Z');

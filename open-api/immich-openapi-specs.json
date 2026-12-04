@@ -27169,6 +27169,13 @@
             },
             "type": "array"
           },
+          "stackIsFavorite": {
+            "description": "Favorite status including accessible stack members, present when withStacked is true",
+            "items": {
+              "type": "boolean"
+            },
+            "type": "array"
+          },
           "thumbhash": {
             "description": "Array of BlurHash strings for generating asset previews (base64 encoded)",
             "items": {

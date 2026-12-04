@@ -250,7 +250,18 @@ export class MetadataService extends BaseService {
 
     const dates = this.getDates(asset, exifTags, stats);
 
-    const { width, height } = this.getImageDimensions(exifTags);
+    let { width, height } = this.getImageDimensions(exifTags);
+    if (asset.type === AssetType.Image && data.source === 'upload' && (!width || !height)) {
+      // A new image must not be marked metadata-complete with a bogus square
+      // layout. Read the image header if EXIF has no dimensions; an unavailable
+      // or unreadable file must fail the job so the queue can retry it.
+      const dimensions = await this.mediaRepository.getImageMetadata(asset.originalPath);
+      width = dimensions.width;
+      height = dimensions.height;
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        throw new Error(`Cannot determine image dimensions for uploaded asset ${asset.id}`);
+      }
+    }
     let geo: ReverseGeocodeResult = { country: null, state: null, city: null },
       latitude: number | null = null,
       longitude: number | null = null;
@@ -581,7 +592,7 @@ export class MetadataService extends BaseService {
     const shouldProbe = asset.type === AssetType.Video || asset.originalPath.toLowerCase().endsWith('.gif');
 
     const [mediaTags, sidecarTags, videoResult] = await Promise.all([
-      this.metadataRepository.readTags(asset.originalPath),
+      this.metadataRepository.readTags(asset.originalPath, { throwOnError: true }),
       sidecarFile ? this.metadataRepository.readTags(sidecarFile.path) : null,
       shouldProbe ? this.getVideoTags(asset.originalPath) : null,
     ]);

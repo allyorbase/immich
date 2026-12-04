@@ -8,6 +8,7 @@ import {
   updateAsset,
   type AssetJobsDto,
   type AssetResponseDto,
+  type StackResponseDto,
 } from '@immich/sdk';
 import { modalManager, toastManager, type ActionItem } from '@immich/ui';
 import {
@@ -39,6 +40,7 @@ import {
 import type { MessageFormatter } from 'svelte-i18n';
 import { goto } from '$app/navigation';
 import { ProjectionType } from '$lib/constants';
+import { lightroomIcon } from '$lib/icons/lightroom';
 import { assetMultiSelectManager } from '$lib/managers/asset-multi-select-manager.svelte';
 import { assetViewerManager } from '$lib/managers/asset-viewer-manager.svelte';
 import { authManager } from '$lib/managers/auth-manager.svelte';
@@ -46,6 +48,7 @@ import { eventManager } from '$lib/managers/event-manager.svelte';
 import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
 import AssetAddToAlbumModal from '$lib/modals/AssetAddToAlbumModal.svelte';
 import AssetTagModal from '$lib/modals/AssetTagModal.svelte';
+import IOSDownloadModal from '$lib/modals/IOSDownloadModal.svelte';
 import ProfileImageCropperModal from '$lib/modals/ProfileImageCropperModal.svelte';
 import SharedLinkCreateModal from '$lib/modals/SharedLinkCreateModal.svelte';
 import { Route } from '$lib/route';
@@ -54,6 +57,8 @@ import { getAssetMediaUrl, getSharedLink, sleep } from '$lib/utils';
 import { downloadUrl } from '$lib/utils';
 import { handleError } from '$lib/utils/handle-error';
 import { getFormatter } from '$lib/utils/i18n';
+import { fetchDownloadFile, isIOSBrowser } from '$lib/utils/ios-download';
+import { getLightroomAsset, isLightroomDesktop, openInLightroom } from '$lib/utils/lightroom';
 
 export const getAssetBulkActions = ($t: MessageFormatter) => {
   const ownedAssets = assetMultiSelectManager.ownedAssets;
@@ -99,7 +104,11 @@ export const getAssetBulkActions = ($t: MessageFormatter) => {
   return { AddToAlbum, RefreshFacesJob, RefreshMetadataJob, RegenerateThumbnailJob, TranscodeVideoJob };
 };
 
-export const getAssetActions = ($t: MessageFormatter, asset: AssetResponseDto & { stackPrimaryAssetId?: string }) => {
+export const getAssetActions = (
+  $t: MessageFormatter,
+  asset: AssetResponseDto & { stackPrimaryAssetId?: string },
+  stack?: StackResponseDto | null,
+) => {
   const sharedLink = getSharedLink();
   const authUser = authManager.authenticated ? authManager.user : undefined;
   const isOwner = !!(authUser && authUser.id === asset.ownerId);
@@ -250,6 +259,32 @@ export const getAssetActions = ($t: MessageFormatter, asset: AssetResponseDto & 
     shortcuts: [{ key: 'e' }],
   };
 
+  const OpenInLightroom: ActionItem = {
+    title: $t('open_in_lightroom'),
+    description: $t('open_in_lightroom_description'),
+    icon: lightroomIcon,
+    $if: () =>
+      isLightroomDesktop() &&
+      !sharedLink &&
+      isOwner &&
+      asset.type === AssetTypeEnum.Image &&
+      !asset.isOffline &&
+      !asset.isTrashed &&
+      asset.visibility !== AssetVisibility.Locked,
+    onAction: () => {
+      try {
+        const target = getLightroomAsset(asset, stack);
+        if (typeof target === 'string') {
+          toastManager.primary($t(target));
+          return;
+        }
+        openInLightroom(target.id);
+      } catch (error) {
+        handleError(error, $t('lightroom_open_failed'));
+      }
+    },
+  };
+
   const SetProfilePicture: ActionItem = {
     title: $t('set_as_profile_picture'),
     icon: mdiAccountCircleOutline,
@@ -316,6 +351,7 @@ export const getAssetActions = ($t: MessageFormatter, asset: AssetResponseDto & 
     Tag,
     TagPeople,
     Edit,
+    OpenInLightroom,
     SetProfilePicture,
     ViewInTimeline,
     ViewSimilar,
@@ -359,6 +395,24 @@ export const handleDownloadAsset = async (asset: AssetResponseDto, { edited }: {
         cacheKey: motionAsset.thumbhash,
       });
     }
+  }
+
+  if (isIOSBrowser()) {
+    // Capture URLs now, including shared-link authorization and edit selection.
+    const downloads = assets.map(({ filename, id, cacheKey }) => ({
+      filename,
+      url: getAssetMediaUrl({ id, size: AssetMediaSize.Original, edited, cacheKey }),
+    }));
+    await modalManager.show(IOSDownloadModal, {
+      loadFiles: async (signal: AbortSignal) => {
+        const files: File[] = [];
+        for (const { filename, url } of downloads) {
+          files.push(await fetchDownloadFile(url, filename, signal));
+        }
+        return files;
+      },
+    });
+    return;
   }
 
   for (const [i, { filename, id, cacheKey }] of assets.entries()) {

@@ -4,8 +4,10 @@ import ffmpeg, { FfprobeData, FfprobeStream } from 'fluent-ffmpeg';
 import _ from 'lodash';
 import { Duration } from 'luxon';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { Writable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { ORIENTATION_TO_SHARP_ROTATION } from 'src/constants';
 import { Exif } from 'src/database';
@@ -787,14 +789,64 @@ export class MediaRepository {
   }
 
   async generateThumbnail(input: string | Buffer, options: GenerateThumbnailOptions, output: string): Promise<void> {
-    await this.getImageDecodingPipeline(input, options)
+    // Finish encoding before opening any destination file. In particular, a
+    // failed retry must never truncate the currently published derivative.
+    const encoded = await this.getImageDecodingPipeline(input, options)
       .toFormat(options.format, {
         quality: options.quality,
         // this is default in libvips (except the threshold is 90), but we need to set it manually in sharp
         chromaSubsampling: options.quality >= 80 ? '4:4:4' : '4:2:0',
         progressive: options.progressive,
       })
-      .toFile(output);
+      .toBuffer();
+
+    const temporary = `${output}.${randomUUID()}.tmp`;
+    try {
+      const file = await fs.open(temporary, 'wx+');
+      try {
+        await file.writeFile(encoded);
+        await file.sync();
+        const verified = Buffer.alloc(encoded.length);
+        let offset = 0;
+        while (offset < verified.length) {
+          const { bytesRead } = await file.read(verified, offset, verified.length - offset, offset);
+          if (bytesRead === 0) {
+            break;
+          }
+          offset += bytesRead;
+        }
+        if (offset !== encoded.length || !verified.equals(encoded)) {
+          throw new Error(`Generated image failed write verification: ${output}`);
+        }
+      } finally {
+        await file.close();
+      }
+      await fs.rename(temporary, output);
+      // The shared filesystem must expose the complete file before clients or
+      // downstream workers can be told it is ready.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          if (!(await fs.readFile(output)).equals(encoded)) {
+            throw new Error(`Generated image failed publication verification: ${output}`);
+          }
+          return;
+        } catch (error) {
+          // A successful rename on the host's shared filesystem can precede
+          // visibility through a new file handle. Retry only that transient
+          // lookup failure; never publish an unreadable or partial image.
+          if (attempt >= 5 || (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw error;
+          }
+          await delay(100 * 2 ** attempt);
+        }
+      }
+    } finally {
+      await fs.unlink(temporary).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') {
+          this.logger.warn(`Unable to remove unpublished image ${temporary}: ${error.message}`);
+        }
+      });
+    }
   }
 
   private getImageDecodingPipeline(input: string | Buffer, options: DecodeToBufferOptions) {

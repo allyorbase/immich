@@ -378,6 +378,13 @@ export class MediaService extends BaseService {
       return JobStatus.Skipped;
     }
 
+    // The host-backed filesystem can briefly fail to open a newly written
+    // derivative. Do not publish it or notify clients until it can be read;
+    // a failed open must reject this job so the queue retries generation.
+    for (const file of generated.files) {
+      await this.storageRepository.readFile(file.path, { buffer: Buffer.alloc(1), length: 1, position: 0 });
+    }
+
     const queriedHasFujiDevelop = asset.edits.some((edit) => edit.action === AssetEditAction.FujiDevelop);
     const persistedEdits = await this.assetEditRepository.getAll(asset.id);
     const editSnapshot = { ...asset, edits: persistedEdits };

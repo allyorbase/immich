@@ -8,6 +8,7 @@ import { BaseService } from 'src/services/base.service';
 import { JobItem } from 'src/types';
 import { hexOrBufferToBase64 } from 'src/utils/bytes';
 import { getAssetEditRevision } from 'src/utils/editor';
+import { isRetryableAssetProcessingJob } from 'src/utils/job-retry';
 
 const asJobItem = (dto: JobCreateDto): JobItem => {
   switch (dto.name) {
@@ -88,6 +89,9 @@ export class JobService extends BaseService {
     try {
       await this.eventRepository.emit('JobStart', queueName, job);
       const response = await this.jobRepository.run(job);
+      if (response === JobStatus.Failed && isRetryableAssetProcessingJob(job.name)) {
+        throw new Error(`${job.name} reported failure`);
+      }
       await this.eventRepository.emit('JobSuccess', { job, response });
       if (response && typeof response === 'string' && [JobStatus.Success, JobStatus.Skipped].includes(response)) {
         await this.onDone(job);
@@ -97,12 +101,10 @@ export class JobService extends BaseService {
     } catch (error: Error | any) {
       await this.eventRepository.emit('JobError', { job, error });
       await this.onFailed(job);
-      // Most Immich handlers historically report failures without asking
-      // BullMQ to retry. Fuji cleanup is backed by a durable DB outbox and is
-      // intentionally different: preserving the thrown error activates its
-      // explicit attempts/backoff policy while leaving every path in the DB.
-      if (job.name === JobName.FujiFileCleanup) {
-        throw error;
+      // BullMQ only retries rejected processors. Logging and resolving here
+      // would incorrectly mark the job complete and discard it.
+      if (job.name === JobName.FujiFileCleanup || isRetryableAssetProcessingJob(job.name)) {
+        throw error instanceof Error ? error : new Error(String(error));
       }
     } finally {
       await this.eventRepository.emit('JobComplete', queueName, job);

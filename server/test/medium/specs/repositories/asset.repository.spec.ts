@@ -362,6 +362,172 @@ describe(AssetRepository.name, () => {
   });
 
   describe('getTimeBucket', () => {
+    describe('stack favorites', () => {
+      it.each<{
+        name: string;
+        primaryFavorite?: boolean;
+        childFavorite: boolean;
+        included: boolean;
+        deletedAt?: Date;
+        visibility?: AssetVisibility;
+      }>([
+        { name: 'only a child is favorite', primaryFavorite: false, childFavorite: true, included: true },
+        { name: 'only the primary is favorite', primaryFavorite: true, childFavorite: false, included: true },
+        { name: 'both are favorite (count once)', primaryFavorite: true, childFavorite: true, included: true },
+        { name: 'no favorites', primaryFavorite: false, childFavorite: false, included: false },
+        { name: 'trashed child', childFavorite: true, deletedAt: new Date(), included: false },
+        { name: 'locked child', childFavorite: true, visibility: AssetVisibility.Locked, included: false },
+        { name: 'hidden child', childFavorite: true, visibility: AssetVisibility.Hidden, included: false },
+        { name: 'archived child', childFavorite: true, visibility: AssetVisibility.Archive, included: true },
+      ])(
+        'uses any accessible favorite: $name',
+        async ({ primaryFavorite = false, childFavorite, included, ...child }) => {
+          const { ctx, sut } = setup();
+          const { user } = await ctx.newUser();
+          const auth = factory.auth({ user });
+          const { asset: primary } = await ctx.newAsset({
+            ownerId: user.id,
+            isFavorite: primaryFavorite,
+            localDateTime: new Date('2026-11-15'),
+          });
+          // A different month catches accidentally returning/counting the child
+          // instead of the current stack cover.
+          const { asset: member } = await ctx.newAsset({
+            ownerId: user.id,
+            isFavorite: childFavorite,
+            localDateTime: new Date('2026-10-15'),
+            deletedAt: child.deletedAt,
+            visibility: child.visibility ?? AssetVisibility.Timeline,
+          });
+        await ctx.newExif({ assetId: primary.id, make: 'FUJIFILM' });
+        await ctx.newExif({ assetId: member.id, make: 'FUJIFILM' });
+          const { stack } = await ctx.newStack({ ownerId: user.id }, [primary.id, member.id]);
+          // Stack creation excludes trashed members while merging, but accepts
+          // explicitly supplied members; the timeline must still filter them.
+          const options = { userIds: [user.id], withStacked: true, isFavorite: true };
+
+          await expect(sut.getTimeBuckets(options)).resolves.toEqual(
+            included ? [{ timeBucket: '2026-11-01', count: 1 }] : [],
+          );
+        const result = await sut.getTimeBucket('2026-11-01', options, auth);
+        const bucket = JSON.parse(result.assets);
+          expect(bucket.id).toEqual(included ? [primary.id] : []);
+          expect(bucket.isFavorite).toEqual(included ? [primaryFavorite] : []);
+          expect(bucket.stackIsFavorite).toEqual(included ? [true] : []);
+          if (included) {
+            expect(bucket.stack[0][0]).toBe(stack.id);
+          }
+
+          // The inverse filter must not also return a favorited stack.
+          const nonFavorites = { ...options, isFavorite: false };
+        const inverseResult = await sut.getTimeBucket('2026-11-01', nonFavorites, auth);
+        const inverse = JSON.parse(inverseResult.assets);
+          expect(inverse.id).toEqual(included ? [] : [primary.id]);
+          await expect(sut.getTimeBuckets(nonFavorites)).resolves.toEqual(
+            included ? [] : [{ timeBucket: '2026-11-01', count: 1 }],
+          );
+        },
+      );
+
+      it('keeps unstacked favorite filtering per-asset and standalone favorites unchanged', async () => {
+        const { ctx, sut } = setup();
+        const { user } = await ctx.newUser();
+        const auth = factory.auth({ user });
+        const create = async (isFavorite: boolean) => {
+          const { asset } = await ctx.newAsset({ ownerId: user.id, isFavorite, localDateTime: new Date('2026-11-15') });
+          await ctx.newExif({ assetId: asset.id, make: 'FUJIFILM' });
+          return asset;
+        };
+        const primary = await create(false);
+        const child = await create(true);
+        const standalone = await create(true);
+        await create(false);
+        await ctx.newStack({ ownerId: user.id }, [primary.id, child.id]);
+        const options = { userIds: [user.id], isFavorite: true };
+        for (const withStacked of [false, true]) {
+          const query = { ...options, withStacked };
+          const result = await sut.getTimeBucket('2026-11-01', query, auth);
+          const bucket = JSON.parse(result.assets);
+          expect(bucket.id.toSorted()).toEqual([withStacked ? primary.id : child.id, standalone.id].toSorted());
+          await expect(sut.getTimeBuckets(query)).resolves.toEqual([{ timeBucket: '2026-11-01', count: 2 }]);
+        }
+      });
+
+      it('survives a primary change and disappears only when the last favorite is removed', async () => {
+        const { ctx, sut } = setup();
+        const { user } = await ctx.newUser();
+        const auth = factory.auth({ user });
+        const { asset: original } = await ctx.newAsset({
+          ownerId: user.id,
+          isFavorite: true,
+          localDateTime: new Date('2026-11-15'),
+        });
+        const { asset: edit } = await ctx.newAsset({
+          ownerId: user.id,
+          isFavorite: false,
+          localDateTime: new Date('2026-11-15'),
+        });
+        await ctx.newExif({ assetId: original.id, make: 'FUJIFILM' });
+        await ctx.newExif({ assetId: edit.id, make: 'FUJIFILM' });
+        const { stack } = await ctx.newStack({ ownerId: user.id }, [original.id, edit.id]);
+        const options = { userIds: [user.id], isFavorite: true, withStacked: true };
+        const ids = async () => {
+          const result = await sut.getTimeBucket('2026-11-01', options, auth);
+          return JSON.parse(result.assets).id;
+        };
+        expect(await ids()).toEqual([original.id]);
+        await ctx.database.updateTable('stack').set({ primaryAssetId: edit.id }).where('id', '=', stack.id).execute();
+        expect(await ids()).toEqual([edit.id]);
+        await sut.update({ id: original.id, isFavorite: false });
+        expect(await ids()).toEqual([]);
+        await expect(sut.getTimeBuckets(options)).resolves.toEqual([]);
+      });
+
+      it('does not use favorites belonging to a different owner or visibility scope', async () => {
+        const { ctx, sut } = setup();
+        const { user } = await ctx.newUser();
+        const { user: other } = await ctx.newUser();
+        const auth = factory.auth({ user });
+        const { asset: primary } = await ctx.newAsset({
+          ownerId: user.id,
+          isFavorite: false,
+          localDateTime: new Date('2026-11-15'),
+        });
+        const { asset: foreign } = await ctx.newAsset({ ownerId: other.id, isFavorite: true });
+        const { asset: archived } = await ctx.newAsset({
+          ownerId: user.id,
+          isFavorite: true,
+          visibility: AssetVisibility.Archive,
+        });
+        await ctx.newExif({ assetId: primary.id, make: 'FUJIFILM' });
+        await ctx.newStack({ ownerId: user.id }, [primary.id, foreign.id, archived.id]);
+        const options = {
+          userIds: [user.id],
+          isFavorite: true,
+          withStacked: true,
+          visibility: AssetVisibility.Timeline,
+        };
+        await expect(sut.getTimeBuckets(options)).resolves.toEqual([]);
+        const result = await sut.getTimeBucket('2026-11-01', options, auth);
+        expect(JSON.parse(result.assets).id).toEqual([]);
+      });
+
+      it('does not expose other owners stack favorite metadata', async () => {
+        const { ctx, sut } = setup();
+        const { user } = await ctx.newUser();
+        const { asset } = await ctx.newAsset({
+          ownerId: user.id,
+          isFavorite: true,
+          localDateTime: new Date('2026-11-15'),
+        });
+        await ctx.newExif({ assetId: asset.id, make: 'FUJIFILM' });
+        const result = await sut.getTimeBucket('2026-11-01', { userIds: [user.id], withStacked: true }, factory.auth());
+        const bucket = JSON.parse(result.assets);
+        expect(bucket.isFavorite).toEqual([false]);
+        expect(bucket.stackIsFavorite).toEqual([false]);
+      });
+    });
+
     it('should order assets by local day first and fileCreatedAt within each day', async () => {
       const { ctx, sut } = setup();
       const { user } = await ctx.newUser();

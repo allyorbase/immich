@@ -176,6 +176,55 @@ describe('TimelineManager', () => {
     });
   });
 
+  describe('stack favorites', () => {
+    it('keeps a non-favorite cover returned for a favorited stack without changing its own heart', async () => {
+      const timelineManager = new TimelineManager();
+      const primary = deriveLocalDateTimeFromFileCreatedAt(
+        timelineAssetFactory.build({
+          isFavorite: false,
+          fileCreatedAt: fromISODateTimeUTCToObject('2024-01-01T00:00:00.000Z'),
+          stack: { id: 'stack-id', primaryAssetId: 'primary-id', assetCount: 3 },
+        }),
+      );
+      sdkMock.getTimeBuckets.mockResolvedValue([{ count: 1, timeBucket: '2024-01-01' }]);
+      sdkMock.getTimeBucket.mockResolvedValue({
+        ...toResponseDto(primary),
+        stackIsFavorite: [true],
+      } as TimeBucketAssetResponseDto);
+      await timelineManager.updateOptions({ isFavorite: true, withStacked: true });
+      await timelineManager.loadTimelineMonth({ year: 2024, month: 1 });
+      expect(await getAssets(timelineManager)).toEqual([
+        expect.objectContaining({ id: primary.id, isFavorite: false, stackIsFavorite: true }),
+      ]);
+      expect(timelineManager.assetCount).toBe(1);
+      timelineManager.destroy();
+    });
+
+    it('uses stack status only for collapsed stacks, and falls back to asset status for older responses', async () => {
+      const timelineManager = new TimelineManager();
+      sdkMock.getTimeBuckets.mockResolvedValue([]);
+      const asset = timelineAssetFactory.build({ isFavorite: false, stackIsFavorite: true });
+      await timelineManager.updateOptions({ isFavorite: true, withStacked: true });
+      expect(timelineManager.isExcluded(asset)).toBe(false);
+      expect(timelineManager.isExcluded({ ...asset, stackIsFavorite: false })).toBe(true);
+      expect(timelineManager.isExcluded({ ...asset, stackIsFavorite: undefined })).toBe(true);
+      await timelineManager.updateOptions({ isFavorite: true, withStacked: false });
+      expect(timelineManager.isExcluded(asset)).toBe(true);
+      timelineManager.destroy();
+    });
+
+    it('reloads server-filtered membership after asset changes instead of inserting a stack child', async () => {
+      const timelineManager = new TimelineManager();
+      sdkMock.getTimeBuckets.mockResolvedValue([]);
+      await timelineManager.updateOptions({ isFavorite: true, withStacked: true });
+      const reload = vi.spyOn(timelineManager, 'updateOptions');
+      timelineManager.upsertAssets([timelineAssetFactory.build({ isFavorite: true })]);
+      expect(timelineManager.assetCount).toBe(0);
+      await vi.waitFor(() => expect(reload).toHaveBeenCalledWith({ isFavorite: true, withStacked: true }, true));
+      timelineManager.destroy();
+    });
+  });
+
   describe('upsertAssets', () => {
     let timelineManager: TimelineManager;
 

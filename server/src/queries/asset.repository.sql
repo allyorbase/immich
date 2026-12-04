@@ -413,6 +413,24 @@ with
         end,
         1
       ) as "ratio",
+      (
+        (
+          "asset"."isFavorite"
+          or exists (
+            select
+              "favorite_member"."id"
+            from
+              "asset" as "favorite_member"
+            where
+              "favorite_member"."stackId" = "asset"."stackId"
+              and "favorite_member"."ownerId" = "asset"."ownerId"
+              and "favorite_member"."isFavorite" = $2
+              and "favorite_member"."deletedAt" is null
+              and "favorite_member"."visibility" in ($3, $4)
+          )
+        )
+        and "asset"."ownerId" = $5
+      ) as "stackIsFavorite",
       "asset_exif"."city",
       "asset_exif"."country",
       "stack"
@@ -427,14 +445,14 @@ with
         where
           "stacked"."stackId" = "asset"."stackId"
           and "stacked"."deletedAt" is null
-          and "stacked"."visibility" = $2
+          and "stacked"."visibility" = $6
         group by
           "stacked"."stackId"
       ) as "stacked_assets" on true
     where
       "asset"."deletedAt" is null
       and "asset"."visibility" in ('archive', 'timeline')
-      and date_trunc('MONTH', "localDateTime" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' = $3
+      and date_trunc('MONTH', "localDateTime" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' = $7
       and not exists (
         select
         from
@@ -467,7 +485,8 @@ with
       coalesce(array_agg("thumbhash"), '{}') as "thumbhash",
       coalesce(array_agg("city"), '{}') as "city",
       coalesce(array_agg("country"), '{}') as "country",
-      coalesce(json_agg("stack"), '[]') as "stack"
+      coalesce(json_agg("stack"), '[]') as "stack",
+      coalesce(array_agg("stackIsFavorite"), '{}') as "stackIsFavorite"
     from
       "cte"
   )

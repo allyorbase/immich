@@ -108,13 +108,24 @@ export class MetadataRepository {
     await this.exiftool.end();
   }
 
-  readTags(path: string): Promise<ImmichTags> {
+  readTags(path: string, { throwOnError = false } = {}): Promise<ImmichTags> {
     const options: ReadTaskOptions | undefined = mimeTypes.isVideo(path) ? { readArgs: ['-ee'] } : undefined;
 
-    return this.exiftool.read(path, options).catch((error) => {
-      this.logger.warn(`Error reading exif data (${path}): ${error}\n${error?.stack}`);
-      return {};
-    }) as Promise<ImmichTags>;
+    return this.exiftool
+      .read(path, options)
+      .then((tags) => {
+        if (throwOnError && tags.Error) {
+          throw new Error(`Error reading exif data (${path}): ${tags.Error}`);
+        }
+        return tags;
+      })
+      .catch((error) => {
+        this.logger.warn(`Error reading exif data (${path}): ${error}\n${error?.stack}`);
+        if (throwOnError) {
+          throw error;
+        }
+        return {};
+      }) as Promise<ImmichTags>;
   }
 
   extractBinaryTag(path: string, tagName: string): Promise<Buffer> {
