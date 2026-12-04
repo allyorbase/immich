@@ -1,15 +1,17 @@
-import { editAsset, removeAssetEdits, type AssetEditsCreateDto, type AssetResponseDto } from '@immich/sdk';
+import TransformTool from '#lib/components/asset-viewer/editor/transform-tool/TransformTool.svelte';
+import { transformManager } from '#lib/managers/edit/transform-manager.svelte.ts';
+import { eventManager } from '#lib/managers/event-manager.svelte.ts';
+import { queryClient } from '#lib/queries/client.ts';
+import { QueryKeys } from '#lib/queries/query-keys.ts';
+import { waitForWebsocketEvent } from '#lib/stores/websocket.ts';
+import { FUJI_DEVELOP_READY_TIMEOUT_MS } from '#lib/utils/fuji-develop.ts';
+import { getFormatter } from '#lib/utils/i18n.ts';
+import { AssetEditAction, type AssetEditsCreateDto, type AssetResponseDto } from '@immich/sdk';
 import { ConfirmModal, modalManager, toastManager } from '@immich/ui';
 import { mdiCropRotate } from '@mdi/js';
 import type { Component } from 'svelte';
-import TransformTool from '$lib/components/asset-viewer/editor/transform-tool/TransformTool.svelte';
-import { transformManager } from '$lib/managers/edit/transform-manager.svelte';
-import { eventManager } from '$lib/managers/event-manager.svelte';
-import { waitForWebsocketEvent } from '$lib/stores/websocket';
-import { FUJI_DEVELOP_ACTION, FUJI_DEVELOP_READY_TIMEOUT_MS } from '$lib/utils/fuji-develop';
-import { getFormatter } from '$lib/utils/i18n';
 
-export type EditAction = AssetEditsCreateDto['edits'][number];
+type EditAction = AssetEditsCreateDto['edits'][number];
 export type EditActions = EditAction[];
 
 export interface EditToolManager {
@@ -25,14 +27,14 @@ export enum EditToolType {
   Transform = 'transform',
 }
 
-export interface EditTool {
+interface EditTool {
   type: EditToolType;
   icon: string;
   component: Component;
   manager: EditToolManager;
 }
 
-export class EditManager {
+class EditManager {
   tools: EditTool[] = [
     {
       type: EditToolType.Transform,
@@ -89,11 +91,7 @@ export class EditManager {
   async activateTool(toolType: EditToolType, asset: AssetResponseDto, edits: AssetEditsCreateDto) {
     this.hasAppliedEdits = false;
     this.currentAsset = asset;
-    this.passthroughEdits = (
-      edits.edits as unknown as Array<{ action: string; parameters: Record<string, unknown> }>
-    )
-      .filter((edit) => edit.action === FUJI_DEVELOP_ACTION)
-      .map(({ action, parameters }) => ({ action, parameters })) as unknown as EditActions;
+    this.passthroughEdits = edits.edits.filter((edit) => edit.action === AssetEditAction.FujiDevelop);
 
     if (this.selectedTool?.type === toolType) {
       return;
@@ -122,7 +120,7 @@ export class EditManager {
     }
   }
 
-  async applyEdits(): Promise<boolean> {
+  async applyEdits(save: (id: string, edits: EditActions) => Promise<unknown>): Promise<boolean> {
     this.isApplyingEdits = true;
 
     const edits = [...this.tools.flatMap((tool) => tool.manager.edits), ...this.passthroughEdits];
@@ -135,23 +133,16 @@ export class EditManager {
 
     try {
       // Setup the websocket listener before sending the edit request
-      const timeout = this.passthroughEdits.some((edit) => edit.action === FUJI_DEVELOP_ACTION)
-        ? FUJI_DEVELOP_READY_TIMEOUT_MS
-        : 10_000;
+      const timeout = this.passthroughEdits.length > 0 ? FUJI_DEVELOP_READY_TIMEOUT_MS : 10_000;
       const editCompleted = waitForWebsocketEvent('AssetEditReadyV2', (event) => event.asset.id === assetId, timeout);
 
-      await (edits.length === 0
-        ? removeAssetEdits({ id: assetId })
-        : editAsset({
-            id: assetId,
-            assetEditsCreateDto: {
-              edits,
-            },
-          }));
+      await save(assetId, edits);
 
       await editCompleted;
 
       eventManager.emit('AssetEditsApplied', assetId);
+      void queryClient.invalidateQueries({ queryKey: QueryKeys.assetOcr({ id: assetId }) });
+      void queryClient.invalidateQueries({ queryKey: QueryKeys.faces({ id: assetId }) });
 
       toastManager.primary(t('editor_edits_applied_success'));
       this.hasAppliedEdits = true;

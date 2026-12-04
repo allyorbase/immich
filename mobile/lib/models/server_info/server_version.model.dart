@@ -2,12 +2,20 @@ import 'package:immich_mobile/utils/semver.dart';
 import 'package:openapi/api.dart';
 
 class ServerVersion extends SemVer {
-  const ServerVersion({required super.major, required super.minor, required super.patch, super.prerelease});
+  final bool supportsPasskeys;
+  final bool supportsSyncPendingReset;
+
+  const ServerVersion({
+    required super.major,
+    required super.minor,
+    required super.patch,
+    super.prerelease,
+    this.supportsPasskeys = false,
+    this.supportsSyncPendingReset = false,
+  });
 
   ServerVersion.fromDto(ServerVersionResponseDto dto)
-    : super(major: dto.major, minor: dto.minor, patch: dto.patch_, prerelease: dto.prerelease);
-
-  bool isAtLeast({int major = 0, int minor = 0, int patch = 0, int? prerelease}) {
-    return this >= SemVer(major: major, minor: minor, patch: patch, prerelease: prerelease);
-  }
+    : supportsPasskeys = dto.featureLevel >= ServerFeatureLevel.Passkeys.toJson(),
+      supportsSyncPendingReset = dto.featureLevel >= ServerFeatureLevel.SyncPendingReset.toJson(),
+      super(major: dto.major, minor: dto.minor, patch: dto.patch_, prerelease: dto.prerelease);
 }

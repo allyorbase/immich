@@ -1,8 +1,4 @@
-import {
-  FujiDevelopParametersSchema,
-  FujiDevelopProcessModel,
-  FujiProfileSlug,
-} from 'src/dtos/editing.dto';
+import { FujiDevelopParametersSchema, FujiDevelopProcessModel, FujiProfileSlug } from 'src/dtos/editing.dto.js';
 
 const validParameters = {
   profileSlug: FujiProfileSlug.NostalgicNeg,
@@ -26,9 +22,9 @@ describe('FujiDevelopParametersSchema', () => {
   });
 
   it('accepts valid settings including explicit white balance', () => {
-    expect(
-      FujiDevelopParametersSchema.safeParse({ ...validParameters, temperature: 5600, tint: -12 }).success,
-    ).toBe(true);
+    expect(FujiDevelopParametersSchema.safeParse({ ...validParameters, temperature: 5600, tint: -12 }).success).toBe(
+      true,
+    );
   });
 
   it.each([

@@ -110,6 +110,7 @@ def test_pipeline_scale_selects_decode_resolution_and_exact_dimensions(
             "libraw_version": [0, 21, 0],
         }
 
+    monkeypatch.setattr(pipeline, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(pipeline, "_require_deterministic_libraw", lambda: None)
     monkeypatch.setattr(
         pipeline,

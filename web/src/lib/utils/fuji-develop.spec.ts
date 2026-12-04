@@ -1,10 +1,10 @@
-import { assetFactory } from '@test-data/factories/asset-factory';
+import { factory } from '#test/unit/factories.ts';
 import {
+  FUJI_DEVELOP_ACTION,
+  FUJI_DEVELOP_PROCESS_MODEL,
   createFujiDevelopParameters,
   defaultFujiDevelopSettings,
   findFujiDevelopSourceAsset,
-  FUJI_DEVELOP_ACTION,
-  FUJI_DEVELOP_PROCESS_MODEL,
   isFujiDevelopParameters,
   isSupportedFujiRawAsset,
   mergeFujiDevelopEdit,
@@ -47,7 +47,7 @@ describe('Fuji RAW development utilities', () => {
   });
 
   it('identifies supported Fujifilm RAF assets', () => {
-    const asset = assetFactory.build({
+    const asset = factory.asset({
       originalFileName: 'DXT51946.RAF',
       originalPath: '/photos/DXT51946.RAF',
       isOffline: false,
@@ -64,13 +64,13 @@ describe('Fuji RAW development utilities', () => {
   });
 
   it('resolves the only supported RAW in a stack without guessing between multiple RAWs', () => {
-    const raw = assetFactory.build({
+    const raw = factory.asset({
       id: 'raw-id',
       originalFileName: 'DXT51946.RAF',
       originalPath: '/photos/DXT51946.RAF',
       exifInfo: { make: 'FUJIFILM', model: 'X-T5' },
     });
-    const jpeg = assetFactory.build({ id: 'jpeg-id', originalFileName: 'DXT51946-edit.jpg' });
+    const jpeg = factory.asset({ id: 'jpeg-id', originalFileName: 'DXT51946-edit.jpg' });
     const stack = { id: 'stack-id', primaryAssetId: raw.id, assets: [raw, jpeg] };
 
     expect(findFujiDevelopSourceAsset(jpeg, stack)).toEqual(raw);

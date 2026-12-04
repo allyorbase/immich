@@ -24,6 +24,14 @@ export const canShareFiles = (files: File[]) => {
   }
 };
 
+export const shareFiles = (files: File[]) => {
+  const shareNavigator: { share?: (data: { files: File[] }) => Promise<void> } = navigator;
+  if (!shareNavigator.share) {
+    throw new TypeError('Native file sharing is unavailable');
+  }
+  return shareNavigator.share({ files });
+};
+
 export const canPreviewDownload = (file: File) =>
   /^image\/(jpeg|png|gif|webp|avif|heic|heif|bmp|tiff)$/.test(file.type);
 

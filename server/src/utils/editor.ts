@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { AssetFace } from 'src/database';
-import { AssetEditAction, AssetEditActionItem } from 'src/dtos/editing.dto';
-import { AssetOcrResponseDto } from 'src/dtos/ocr.dto';
-import { ImageDimensions } from 'src/types';
+import { AssetFace } from 'src/database.js';
+import { AssetEditAction, type AssetEditActionItem } from 'src/dtos/editing.dto.js';
+import { AssetOcrResponseDto } from 'src/dtos/ocr.dto.js';
+import type { ImageDimensions } from 'src/types.js';
 
 type BoundingBox = {
   x1: number;
@@ -14,10 +14,10 @@ type BoundingBox = {
 export type SpatialAssetEdit = Exclude<AssetEditActionItem, { action: AssetEditAction.FujiDevelop }>;
 
 /**
- * Fingerprint an ordered edit-list revision using the row IDs created by replaceAll.
- * Parameter JSON is deliberately excluded because PostgreSQL JSONB key ordering is
- * not guaranteed to match the request that created the edit.
- */
+Fingerprint an ordered edit-list revision using the row IDs created by replaceAll.
+Parameter JSON is deliberately excluded because PostgreSQL JSONB key ordering is
+not guaranteed to match the request that created the edit.
+*/
 export const getAssetEditRevision = (edits: ReadonlyArray<{ id: string }>): string =>
   createHash('sha256')
     .update(edits.map(({ id }) => id).join('\0'))

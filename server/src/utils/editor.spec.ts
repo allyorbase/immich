@@ -1,15 +1,15 @@
-import { AssetFace } from 'src/database';
-import { AssetEditAction, AssetEditActionItem } from 'src/dtos/editing.dto';
-import { AssetOcrResponseDto } from 'src/dtos/ocr.dto';
-import { SourceType } from 'src/enum';
+import { describe, expect, it } from 'vitest';
+import { AssetFace } from 'src/database.js';
+import { AssetEditAction, type AssetEditActionItem } from 'src/dtos/editing.dto.js';
+import { AssetOcrResponseDto } from 'src/dtos/ocr.dto.js';
+import { AssetVisibility, SourceType } from 'src/enum.js';
 import {
   boundingBoxOverlap,
   checkFaceVisibility,
   checkOcrVisibility,
   getAssetEditRevision,
   getSpatialAssetEdits,
-} from 'src/utils/editor';
-import { describe, expect, it } from 'vitest';
+} from 'src/utils/editor.js';
 
 describe('asset edit revisions', () => {
   it('is stable for the same ordered edit row IDs', () => {
@@ -24,7 +24,7 @@ describe('asset edit revisions', () => {
     expect(getAssetEditRevision([{ id: 'one' }, { id: 'three' }])).not.toBe(revision);
   });
 
-  it('removes Fuji development from Sharp spatial edits', () => {
+  it('removes Fuji development from spatial edits', () => {
     const edits = [
       { id: 'fuji-edit-id', action: AssetEditAction.FujiDevelop, parameters: {} },
       { id: 'rotate-edit-id', action: AssetEditAction.Rotate, parameters: { angle: 90 } },
@@ -94,12 +94,15 @@ const createFace = (params: Partial<AssetFace> = {}): AssetFace => ({
   boundingBoxY2: 200,
   imageWidth: 1000,
   imageHeight: 1000,
-  personId: null,
+  personGroupId: null,
   sourceType: SourceType.MachineLearning,
   person: null,
   updatedAt: new Date(),
   updateId: 'update-id',
   isVisible: true,
+  ownerId: 'owner-id',
+  assetVisibility: AssetVisibility.Timeline,
+  assetDeletedAt: null,
   ...params,
 });
 

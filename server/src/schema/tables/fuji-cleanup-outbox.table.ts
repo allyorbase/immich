@@ -1,5 +1,5 @@
-import { Column, CreateDateColumn, Generated, Table, Timestamp, Unique } from '@immich/sql-tools';
-import { PrimaryGeneratedUuidV7Column } from 'src/decorators';
+import { Column, CreateDateColumn, Table, Unique, type Generated, type Timestamp } from '@immich/sql-tools';
+import { PrimaryGeneratedUuidV7Column } from 'src/decorators.js';
 
 @Table('fuji_cleanup_outbox')
 @Unique({ columns: ['path'] })

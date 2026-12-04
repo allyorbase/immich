@@ -44,13 +44,11 @@ const graphic = (
   banner,
 });
 
-/**
- * Canonical renderer profiles, in the order shown by the RAW editor.
- *
- * Keep this as the single source of truth for both the selectable renderer
- * slugs and the existing EXIF-to-banner presentation mapping. In particular,
- * REALA ACE intentionally resolves to the validated v2 renderer profile.
- */
+// Canonical renderer profiles, in the order shown by the RAW editor.
+//
+// Keep this as the single source of truth for both the selectable renderer
+// slugs and the existing EXIF-to-banner presentation mapping. In particular,
+// REALA ACE intentionally resolves to the validated v2 renderer profile.
 export const FUJI_FILM_SIMULATIONS: readonly FilmSimulationGraphic[] = [
   graphic('provia-standard', 'PROVIA', 'provia', 'provia'),
   graphic('velvia-vivid', 'Velvia / Vivid', 'velvia', 'velvia'),

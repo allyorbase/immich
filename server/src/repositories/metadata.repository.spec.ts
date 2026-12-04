@@ -1,6 +1,6 @@
 import { ExifTool } from 'exiftool-vendored';
-import { LoggingRepository } from 'src/repositories/logging.repository';
-import { MetadataRepository } from 'src/repositories/metadata.repository';
+import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { MetadataRepository } from 'src/repositories/metadata.repository.js';
 
 describe(MetadataRepository.name, () => {
   let sut: MetadataRepository;

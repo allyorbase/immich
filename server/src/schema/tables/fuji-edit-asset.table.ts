@@ -3,24 +3,24 @@ import {
   Column,
   CreateDateColumn,
   ForeignKeyColumn,
-  Generated,
   Table,
-  Timestamp,
   Unique,
   UpdateDateColumn,
+  type Generated,
+  type Timestamp,
 } from '@immich/sql-tools';
-import { UpdatedAtTrigger, UpdateIdColumn } from 'src/decorators';
-import type { PersistedAssetEditActionItem } from 'src/dtos/editing.dto';
-import { AssetTable } from 'src/schema/tables/asset.table';
+import { UpdateIdColumn, UpdatedAtTrigger } from 'src/decorators.js';
+import type { PersistedAssetEditActionItem } from 'src/dtos/editing.dto.js';
+import { AssetTable } from 'src/schema/tables/asset.table.js';
 
 export type FujiEditStatus = 'pending' | 'ready' | 'failed';
 
 /**
- * Durable request/publication state for one independently rendered JPEG per
- * immutable Fuji RAW. `editAssetId` is reserved before the first render and
- * intentionally has no foreign key: the asset row does not exist until bytes
- * have rendered successfully.
- */
+Durable request/publication state for one independently rendered JPEG per
+immutable Fuji RAW. `editAssetId` is reserved before the first render and
+intentionally has no foreign key: the asset row does not exist until bytes
+have rendered successfully.
+*/
 @Table('fuji_edit_asset')
 @UpdatedAtTrigger('fuji_edit_asset_updatedAt')
 @Unique({ columns: ['editAssetId'] })

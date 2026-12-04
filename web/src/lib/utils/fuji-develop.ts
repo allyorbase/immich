@@ -1,5 +1,4 @@
 import { getBaseUrl, type AssetResponseDto, type StackResponseDto } from '@immich/sdk';
-import { getFilenameExtension } from '$lib/utils/asset-utils';
 import { getFilmSimulationGraphic, isFujiFilmSimulationSlug, type FujiFilmSimulationSlug } from './film-simulation';
 
 export const FUJI_DEVELOP_ACTION = 'fuji_develop' as const;
@@ -83,10 +82,8 @@ const requirePositiveIntegerHeader = (response: Response, name: string): number 
   return value;
 };
 
-/**
- * Request an ephemeral display-sized render. The response is never registered
- * as an Immich asset; only the explicit full-resolution action persists edits.
- */
+// Request an ephemeral display-sized render. The response is never registered
+// as an Immich asset; only the explicit full-resolution action persists edits.
 export const renderFujiDevelopPreview = async ({
   sourceAssetId,
   edits,
@@ -219,10 +216,8 @@ export const createFujiDevelopParameters = (
   ...settings,
 });
 
-/**
- * Replace only the Fuji develop edit and retain every native Immich edit.
- * Crop remains first, matching the server's existing edit-order contract.
- */
+// Replace only the Fuji develop edit and retain every native Immich edit.
+// Crop remains first, matching the server's existing edit-order contract.
 export const mergeFujiDevelopEdit = (
   edits: readonly StoredAssetEdit[],
   parameters: FujiDevelopParameters,
@@ -255,6 +250,11 @@ export const fujiDevelopSignature = (parameters: FujiDevelopParameters): string 
 export const getAsShotFujiProfileSlug = (filmMode: string | null | undefined): FujiFilmSimulationSlug =>
   (filmMode && getFilmSimulationGraphic(filmMode)?.slug) || 'provia-standard';
 
+const getFilenameExtension = (filename: string) => {
+  const extensionIndex = filename.lastIndexOf('.');
+  return extensionIndex > 0 ? filename.slice(extensionIndex + 1).toLowerCase() : '';
+};
+
 export const isSupportedFujiRawAsset = (asset: AssetResponseDto): boolean => {
   const extension = getFilenameExtension(asset.originalFileName) || getFilenameExtension(asset.originalPath);
   const make = asset.exifInfo?.make?.trim().toUpperCase();
@@ -262,12 +262,10 @@ export const isSupportedFujiRawAsset = (asset: AssetResponseDto): boolean => {
   return extension === 'raf' && make === 'FUJIFILM' && (model === 'X-T5' || model === 'X100VI');
 };
 
-/**
- * Resolve the RAW that owns the Fuji recipe shown for the selected stack item.
- * A selected RAW is unambiguous. For another stack member, only infer the
- * source when the stack contains exactly one supported RAW; choosing the first
- * of multiple RAWs could silently edit the wrong photograph.
- */
+// Resolve the RAW that owns the Fuji recipe shown for the selected stack item.
+// A selected RAW is unambiguous. For another stack member, only infer the
+// source when the stack contains exactly one supported RAW; choosing the first
+// of multiple RAWs could silently edit the wrong photograph.
 export const findFujiDevelopSourceAsset = (
   asset: AssetResponseDto,
   stack?: StackResponseDto | null,
@@ -276,6 +274,6 @@ export const findFujiDevelopSourceAsset = (
     return asset;
   }
 
-  const sources = stack?.assets.filter(isSupportedFujiRawAsset) ?? [];
+  const sources = stack?.assets.filter((candidate) => isSupportedFujiRawAsset(candidate)) ?? [];
   return sources.length === 1 ? sources[0] : undefined;
 };
