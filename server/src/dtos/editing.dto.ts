@@ -1,4 +1,4 @@
-import { createZodDto } from 'nestjs-zod';
+import { createZodDto } from '@immich/nestjs-standard-schema/zod';
 import z from 'zod';
 
 export enum AssetEditAction {
@@ -69,7 +69,9 @@ const CropParametersSchema = z
 const RotateParametersSchema = z
   .object({
     angle: z
-      .number()
+      .int()
+      .min(0)
+      .max(270)
       .refine((v) => [0, 90, 180, 270].includes(v), {
         error: 'Angle must be one of the following values: 0, 90, 180, 270',
       })
@@ -87,16 +89,22 @@ export const FujiDevelopParametersSchema = z
   .object({
     profileSlug: FujiProfileSlugSchema,
     processModel: FujiDevelopProcessModelSchema,
-    exposure: z.number().min(-5).max(5).describe('Exposure adjustment in stops'),
-    contrast: z.number().min(-100).max(100).describe('Contrast adjustment'),
-    highlights: z.number().min(-100).max(100).describe('Highlights adjustment'),
-    shadows: z.number().min(-100).max(100).describe('Shadows adjustment'),
-    whites: z.number().min(-100).max(100).describe('Whites adjustment'),
-    blacks: z.number().min(-100).max(100).describe('Blacks adjustment'),
-    temperature: z.number().min(2000).max(50_000).nullable().describe('White balance temperature in kelvin'),
-    tint: z.number().min(-150).max(150).nullable().describe('White balance tint adjustment'),
-    vibrance: z.number().min(-100).max(100).describe('Vibrance adjustment'),
-    saturation: z.number().min(-100).max(100).describe('Saturation adjustment'),
+    exposure: z.number().min(-5).max(5).meta({ format: 'double' }).describe('Exposure adjustment in stops'),
+    contrast: z.number().min(-100).max(100).meta({ format: 'double' }).describe('Contrast adjustment'),
+    highlights: z.number().min(-100).max(100).meta({ format: 'double' }).describe('Highlights adjustment'),
+    shadows: z.number().min(-100).max(100).meta({ format: 'double' }).describe('Shadows adjustment'),
+    whites: z.number().min(-100).max(100).meta({ format: 'double' }).describe('Whites adjustment'),
+    blacks: z.number().min(-100).max(100).meta({ format: 'double' }).describe('Blacks adjustment'),
+    temperature: z
+      .number()
+      .min(2000)
+      .max(50_000)
+      .meta({ format: 'double' })
+      .nullable()
+      .describe('White balance temperature in kelvin'),
+    tint: z.number().min(-150).max(150).meta({ format: 'double' }).nullable().describe('White balance tint adjustment'),
+    vibrance: z.number().min(-100).max(100).meta({ format: 'double' }).describe('Vibrance adjustment'),
+    saturation: z.number().min(-100).max(100).meta({ format: 'double' }).describe('Saturation adjustment'),
   })
   .strict()
   .meta({ id: 'FujiDevelopParameters' });
@@ -131,7 +139,7 @@ function getExpectedKeysByActionMessage(): string {
 }
 
 function isParametersValidForAction(edit: z.infer<typeof AssetEditActionItemSchema>): boolean {
-  return actionParameterMap[edit.action].safeParse(edit.parameters).success;
+  return actionParameterMap[edit.action].validate(edit.parameters);
 }
 
 const AssetEditActionItemSchema = z
@@ -170,29 +178,24 @@ function uniqueEditActions(edits: z.infer<typeof AssetEditActionItemSchema>[]): 
   return true;
 }
 
-const AssetEditsCreateSchema = z
-  .object({
-    edits: z
-      .array(AssetEditActionItemSchema)
-      .min(1)
-      .describe('List of edit actions to apply')
-      .refine(uniqueEditActions, { error: 'Duplicate edit actions are not allowed' }),
-  })
-  .meta({ id: 'AssetEditsCreateDto' });
-
 const AssetEditActionItemResponseSchema = AssetEditActionItemSchema.extend({
   id: z.uuidv4().describe('Asset edit ID'),
 }).meta({ id: 'AssetEditActionItemResponseDto' });
 
-const AssetEditsResponseSchema = z
-  .object({
-    assetId: z.uuidv4().describe('Asset ID these edits belong to'),
-    edits: z.array(AssetEditActionItemResponseSchema).describe('List of edit actions applied to the asset'),
-  })
-  .meta({ id: 'AssetEditsResponseDto' });
-
 export class AssetEditActionItemResponseDto extends createZodDto(AssetEditActionItemResponseSchema) {}
-export class AssetEditsCreateDto extends createZodDto(AssetEditsCreateSchema) {}
-export class AssetEditsResponseDto extends createZodDto(AssetEditsResponseSchema) {}
+
+export class AssetEditsCreateDto extends createZodDto({
+  edits: z
+    .array(AssetEditActionItemSchema)
+    .min(1)
+    .describe('List of edit actions to apply')
+    .refine(uniqueEditActions, { error: 'Duplicate edit actions are not allowed' }),
+}) {}
+
+export class AssetEditsResponseDto extends createZodDto({
+  assetId: z.uuidv4().describe('Asset ID these edits belong to'),
+  edits: z.array(AssetEditActionItemResponseSchema).describe('List of edit actions applied to the asset'),
+}) {}
+
 export type CropParameters = z.infer<typeof CropParametersSchema>;
 export type FujiDevelopParameters = z.infer<typeof FujiDevelopParametersSchema>;

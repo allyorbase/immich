@@ -1,25 +1,35 @@
 import { Injectable } from '@nestjs/common';
-import { Kysely, OrderByDirection, Selectable, ShallowDehydrateObject, sql } from 'kysely';
+import {
+  expressionBuilder,
+  sql,
+  type Kysely,
+  type OrderByDirection,
+  type Selectable,
+  type ShallowDehydrateObject,
+} from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
-import { columns } from 'src/database';
-import { DummyValue, GenerateSql } from 'src/decorators';
-import { MapAsset } from 'src/dtos/asset-response.dto';
-import { SearchFilter, SearchOrder } from 'src/dtos/search.dto';
-import { AssetStatus, AssetType, AssetVisibility, VectorIndex } from 'src/enum';
-import { probes } from 'src/repositories/database.repository';
-import { DB } from 'src/schema';
-import { AssetExifTable } from 'src/schema/tables/asset-exif.table';
+import z from 'zod';
+import { columns } from 'src/database.js';
+import { DummyValue, GenerateSql } from 'src/decorators.js';
+import { MapAsset } from 'src/dtos/asset-response.dto.js';
+import { DEFAULT_SEARCH_ORDER, SearchFilter, SearchOrder } from 'src/dtos/search.dto.js';
+import { AssetOrder, AssetStatus, AssetType, AssetVisibility, SearchOrderField, VectorIndex } from 'src/enum.js';
+import { probes } from 'src/repositories/database.repository.js';
+import { DB } from 'src/schema/index.js';
+import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
 import {
   anyUuid,
+  asUuid,
   searchAssetBuilder,
   searchAssetBuilderLegacy,
   searchMetadataV3Examples,
+  searchRandomV3Examples,
+  searchSmartV3Examples,
   searchStatisticsV3Examples,
   withExifInner,
-  withSearchOrder,
-} from 'src/utils/database';
-import { paginationHelper } from 'src/utils/pagination';
-import z from 'zod';
+} from 'src/utils/database.js';
+import { paginationHelper, type CursorPaginationOptions } from 'src/utils/pagination.js';
+import { MetadataCursor, SmartCursor } from 'src/utils/search-cursor.js';
 
 export interface SearchAssetIdOptions {
   checksum?: Buffer;
@@ -54,6 +64,8 @@ export interface SearchOneToOneRelationOptions {
 export interface SearchRelationOptions extends SearchOneToOneRelationOptions {
   withFaces?: boolean;
   withPeople?: boolean;
+  /** whose version of the people to select, required when selecting faces or people */
+  viewingUserId?: string;
 }
 
 export interface SearchDateOptions {
@@ -133,19 +145,20 @@ export type AssetSearchOptions = Omit<BaseAssetSearchOptions, 'visibility'> &
 
 export type AssetSearchBuilderOptions = Omit<AssetSearchOptions, 'orderDirection'>;
 
+export interface AssetSearchScope {
+  userIds: string[];
+  lockedOwnerId: string;
+  /** whose version of the people to select, required when selecting faces or people */
+  viewingUserId?: string;
+}
+
 export interface AssetSearchBuilderV3Options {
   filter?: SearchFilter;
-  /** Server-derived ownership scope. Never client-controlled. */
-  userIds?: string[];
   withExif?: boolean;
   withFaces?: boolean;
   withPeople?: boolean;
   withStacked?: boolean;
   order?: SearchOrder;
-}
-
-export interface AssetSearchPaginationV3Options {
-  size: number;
 }
 
 export type SmartSearchOptions = SearchDateOptions &
@@ -156,13 +169,12 @@ export type SmartSearchOptions = SearchDateOptions &
   SearchUserIdOptions &
   SearchPeopleOptions &
   SearchTagOptions &
-  SearchOcrOptions & { visibility?: AssetVisibility | 'not-locked' };
-
-export type OcrSearchOptions = SearchDateOptions & SearchOcrOptions;
+  SearchOcrOptions & { visibility?: AssetVisibility | 'not-locked'; viewingUserId?: string };
 
 export type LargeAssetSearchOptions = AssetSearchOptions & { minFileSize?: number };
 
-export interface FaceEmbeddingSearch extends SearchEmbeddingOptions {
+export interface FaceEmbeddingSearch extends Omit<SearchEmbeddingOptions, 'userIds'> {
+  clusterGroupId: string;
   hasPerson?: boolean;
   numResults: number;
   maxDistance: number;
@@ -172,7 +184,7 @@ export interface FaceEmbeddingSearch extends SearchEmbeddingOptions {
 export interface FaceSearchResult {
   distance: number;
   id: string;
-  personId: string | null;
+  personGroupId: string | null;
 }
 
 export interface AssetDuplicateResult {
@@ -204,10 +216,18 @@ export interface GetCameraLensModelsOptions {
   model?: string;
 }
 
+const searchOrderColumns = {
+  [SearchOrderField.FileCreatedAt]: { column: 'asset.fileCreatedAt', exif: false },
+  [SearchOrderField.LocalDateTime]: { column: 'asset.localDateTime', exif: false },
+  [SearchOrderField.FileSizeInBytes]: { column: 'asset_exif.fileSizeInByte', exif: true },
+  [SearchOrderField.Rating]: { column: 'asset_exif.rating', exif: true },
+} as const;
+
 @Injectable()
 export class SearchRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
+  // TODO(v4): remove with the deprecated flat-field search API
   @GenerateSql({
     params: [
       { page: 1, size: 100 },
@@ -233,6 +253,7 @@ export class SearchRepository {
     return paginationHelper(items, pagination.size);
   }
 
+  // TODO(v4): remove with the deprecated flat-field search API
   @GenerateSql({
     params: [
       {
@@ -249,6 +270,7 @@ export class SearchRepository {
       .executeTakeFirstOrThrow();
   }
 
+  // TODO(v4): remove with the deprecated flat-field search API
   @GenerateSql({
     params: [
       100,
@@ -269,6 +291,7 @@ export class SearchRepository {
       .execute();
   }
 
+  // TODO(v4): remove with the deprecated flat-field search API
   @GenerateSql({
     params: [
       100,
@@ -286,12 +309,16 @@ export class SearchRepository {
     return searchAssetBuilderLegacy(this.db, options)
       .select(columns.searchAsset)
       .$call(withExifInner)
+      .$if(options.visibility !== AssetVisibility.Hidden, (qb) =>
+        qb.where('asset.visibility', '!=', sql.lit(AssetVisibility.Hidden)),
+      )
       .where('asset_exif.fileSizeInByte', '>', options.minFileSize || 0)
       .orderBy('asset_exif.fileSizeInByte', orderDirection)
       .limit(size)
       .execute();
   }
 
+  // TODO(v4): remove with the deprecated flat-field search API
   @GenerateSql({
     params: [
       { page: 1, size: 200 },
@@ -306,7 +333,7 @@ export class SearchRepository {
     ],
   })
   searchSmart(pagination: SearchPaginationOptions, options: SmartSearchOptions) {
-    if (!z.int().min(1).max(1000).safeParse(pagination.size).success) {
+    if (!z.int().min(1).max(1000).validate(pagination.size)) {
       throw new Error(`Invalid value for 'size': ${pagination.size}`);
     }
 
@@ -341,8 +368,8 @@ export class SearchRepository {
       },
     ],
   })
-  searchFaces({ userIds, embedding, numResults, maxDistance, hasPerson, minBirthDate }: FaceEmbeddingSearch) {
-    if (!z.int().min(1).max(1000).safeParse(numResults).success) {
+  searchFaces({ clusterGroupId, embedding, numResults, maxDistance, hasPerson, minBirthDate }: FaceEmbeddingSearch) {
+    if (!z.int().min(1).max(1000).validate(numResults)) {
       throw new Error(`Invalid value for 'numResults': ${numResults}`);
     }
 
@@ -352,20 +379,29 @@ export class SearchRepository {
         .with('cte', (qb) =>
           qb
             .selectFrom('asset_face')
-            .select([
-              'asset_face.id',
-              'asset_face.personId',
-              sql<number>`face_search.embedding <=> ${embedding}`.as('distance'),
-            ])
             .innerJoin('asset', 'asset.id', 'asset_face.assetId')
             .innerJoin('face_search', 'face_search.faceId', 'asset_face.id')
-            .leftJoin('person', 'person.id', 'asset_face.personId')
-            .where('asset.ownerId', '=', anyUuid(userIds))
+            .select([
+              'asset_face.id',
+              'asset_face.personGroupId',
+              sql<number>`face_search.embedding <=> ${embedding}`.as('distance'),
+            ])
+            .where('asset.ownerId', 'in', (eb) =>
+              eb.selectFrom('user').select('user.id').where('user.clusterGroupId', '=', clusterGroupId),
+            )
             .where('asset.deletedAt', 'is', null)
-            .$if(!!hasPerson, (qb) => qb.where('asset_face.personId', 'is not', null))
+            .$if(!!hasPerson, (qb) => qb.where('asset_face.personGroupId', 'is not', null))
             .$if(!!minBirthDate, (qb) =>
               qb.where((eb) =>
-                eb.or([eb('person.birthDate', 'is', null), eb('person.birthDate', '<=', minBirthDate!)]),
+                eb.not(
+                  eb.exists(
+                    eb
+                      .selectFrom('person')
+                      .select('person.personGroupId')
+                      .whereRef('person.personGroupId', '=', 'asset_face.personGroupId')
+                      .where('person.birthDate', '>', minBirthDate!),
+                  ),
+                ),
               ),
             )
             .orderBy('distance')
@@ -518,20 +554,84 @@ export class SearchRepository {
     return res.map((row) => row.lensModel!);
   }
 
+  // TODO(v4): drop the V3 suffix once the legacy methods are removed
   @GenerateSql(...searchMetadataV3Examples)
-  searchMetadataV3(
-    pagination: AssetSearchPaginationV3Options,
+  async searchMetadataV3(
+    pagination: CursorPaginationOptions<MetadataCursor>,
     options: AssetSearchBuilderV3Options,
-  ): Promise<MapAsset[]> {
-    return withSearchOrder(searchAssetBuilder(this.db, options), options.order)
+    scope: AssetSearchScope,
+  ) {
+    const { cursor } = pagination;
+    const { field, direction } = options.order ?? DEFAULT_SEARCH_ORDER;
+    const { column, exif } = searchOrderColumns[field];
+    const op = direction === AssetOrder.Asc ? '>' : '<';
+    const eb = expressionBuilder<DB, 'asset' | 'asset_exif'>();
+    const items = await searchAssetBuilder(this.db, options, scope)
       .select(columns.searchAsset)
-      .limit(pagination.size)
+      .$if(exif, (qb) => qb.leftJoin('asset_exif', 'asset.id', 'asset_exif.assetId').select(column))
+      .$if(!!cursor, (qb) => {
+        const { value, id } = cursor!;
+        if (value === null) {
+          return qb.where(eb.and([eb(column, 'is', null), eb('asset.id', op, asUuid(id))]));
+        }
+
+        const after = eb(eb.refTuple(column, 'asset.id'), op, eb.tuple(value, asUuid(id)));
+        return qb.where(exif ? eb.or([after, eb(column, 'is', null)]) : after);
+      })
+      .orderBy(eb.ref(column), (ob) => {
+        const ordered = direction === AssetOrder.Asc ? ob.asc() : ob.desc();
+        // nulls last: assets without an asset_exif row would otherwise lead descending results
+        return exif ? ordered.nullsLast() : ordered;
+      })
+      // id tie-break for deterministic pagination
+      .orderBy('asset.id', direction)
+      .limit(pagination.take + 1)
+      .execute();
+    return paginationHelper(items, pagination.take);
+  }
+
+  // TODO(v4): drop the V3 suffix once the legacy methods are removed
+  @GenerateSql(...searchRandomV3Examples)
+  searchRandomV3(
+    size: number,
+    options: Omit<AssetSearchBuilderV3Options, 'order'>,
+    scope: AssetSearchScope,
+  ): Promise<MapAsset[]> {
+    return searchAssetBuilder(this.db, options, scope)
+      .select(columns.searchAsset)
+      .orderBy(sql`random()`)
+      .limit(size)
       .execute();
   }
 
+  // TODO(v4): drop the V3 suffix once the legacy methods are removed
+  @GenerateSql(...searchSmartV3Examples)
+  searchSmartV3(
+    pagination: CursorPaginationOptions<SmartCursor>,
+    options: Omit<AssetSearchBuilderV3Options, 'order'> & { embedding: string },
+    scope: AssetSearchScope,
+  ) {
+    const { cursor } = pagination;
+    return this.db.transaction().execute(async (trx) => {
+      await sql`set local vchordrq.probes = ${sql.lit(probes[VectorIndex.Clip])}`.execute(trx);
+      const distance = sql<number>`smart_search.embedding <=> ${options.embedding}`;
+      const items = await searchAssetBuilder(trx, options, scope)
+        .select(columns.searchAsset)
+        .select(distance.as('distance'))
+        .innerJoin('smart_search', 'asset.id', 'smart_search.assetId')
+        .$if(!!cursor, (qb) => qb.where(distance, '>', cursor!.distance))
+        // no id tie-break: a secondary sort key keeps the query from using the vector index
+        .orderBy(distance)
+        .limit(pagination.take + 1)
+        .execute();
+      return paginationHelper(items, pagination.take);
+    });
+  }
+
+  // TODO(v4): drop the V3 suffix once the legacy methods are removed
   @GenerateSql(...searchStatisticsV3Examples)
-  searchStatisticsV3(options: AssetSearchBuilderV3Options) {
-    return searchAssetBuilder(this.db, options)
+  searchStatisticsV3(options: AssetSearchBuilderV3Options, scope: AssetSearchScope) {
+    return searchAssetBuilder(this.db, options, scope)
       .select((qb) => qb.fn.countAll<number>().as('total'))
       .executeTakeFirstOrThrow();
   }

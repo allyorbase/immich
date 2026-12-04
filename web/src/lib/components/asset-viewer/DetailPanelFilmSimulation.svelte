@@ -1,14 +1,21 @@
 <script lang="ts">
-  import ClassicChromeBanner from '$lib/components/asset-viewer/ClassicChromeBanner.svelte';
-  import DetailPanelDevelopSlider from '$lib/components/asset-viewer/DetailPanelDevelopSlider.svelte';
-  import FujifilmFilmSimulationBanner from '$lib/components/asset-viewer/FujifilmFilmSimulationBanner.svelte';
-  import { waitForWebsocketEvent } from '$lib/stores/websocket';
+  import ClassicChromeBanner from '#lib/components/asset-viewer/ClassicChromeBanner.svelte';
+  import DetailPanelDevelopSlider from '#lib/components/asset-viewer/DetailPanelDevelopSlider.svelte';
+  import FujifilmFilmSimulationBanner from '#lib/components/asset-viewer/FujifilmFilmSimulationBanner.svelte';
+  import { waitForWebsocketEvent } from '#lib/stores/websocket.ts';
+  import { filmSimulationBannerConfigs } from '#lib/utils/film-simulation-banner.ts';
   import {
+    FUJI_FILM_SIMULATIONS,
+    getFilmSimulationBySlug,
+    getFilmSimulationGraphic,
+    type FujiFilmSimulationSlug,
+  } from '#lib/utils/film-simulation.ts';
+  import {
+    FUJI_DEVELOP_CONTROL_CONFIG,
+    FUJI_DEVELOP_READY_TIMEOUT_MS,
     createFujiDevelopParameters,
     defaultFujiDevelopSettings,
     findFujiDevelopEdit,
-    FUJI_DEVELOP_CONTROL_CONFIG,
-    FUJI_DEVELOP_READY_TIMEOUT_MS,
     fujiDevelopSignature,
     getAsShotFujiProfileSlug,
     isFujiDevelopParameters,
@@ -16,20 +23,13 @@
     mergeFujiDevelopEdit,
     prepareFujiDevelopPreview,
     renderFujiDevelopPreview,
-    type FujiDevelopedAsset,
     type FujiDevelopParameters,
     type FujiDevelopPreview,
     type FujiDevelopSettings,
+    type FujiDevelopedAsset,
     type StoredAssetEdit,
-  } from '$lib/utils/fuji-develop';
-  import {
-    FUJI_FILM_SIMULATIONS,
-    getFilmSimulationBySlug,
-    getFilmSimulationGraphic,
-    type FujiFilmSimulationSlug,
-  } from '$lib/utils/film-simulation';
-  import { filmSimulationBannerConfigs } from '$lib/utils/film-simulation-banner';
-  import { handleError } from '$lib/utils/handle-error';
+  } from '#lib/utils/fuji-develop.ts';
+  import { handleError } from '#lib/utils/handle-error.ts';
   import { editAsset, getAssetEdits, type AssetEditsCreateDto, type AssetResponseDto } from '@immich/sdk';
   import { toastManager } from '@immich/ui';
   import { onDestroy } from 'svelte';
@@ -52,7 +52,7 @@
 
   let {
     filmMode,
-    asShotFilmMode,
+    asShotFilmMode = filmMode,
     asset,
     sourceAsset,
     isOwner = false,
@@ -61,7 +61,6 @@
     onPreviewed,
     onPreviewCleared,
   }: Props = $props();
-  let resolvedAsShotFilmMode = $derived(asShotFilmMode ?? filmMode);
   let selectorOpen = $state(false);
   let levelsOpen = $state(false);
   let isLoading = $state(false);
@@ -74,7 +73,7 @@
   let storedEdits = $state<StoredAssetEdit[]>([]);
   let editAssetId = $state<string>();
   let settings = $state<FujiDevelopSettings>(defaultFujiDevelopSettings());
-  let profileSlug = $state<FujiFilmSimulationSlug>(getAsShotFujiProfileSlug(asShotFilmMode ?? filmMode));
+  let profileSlug = $state<FujiFilmSimulationSlug>(getAsShotFujiProfileSlug(asShotFilmMode));
   let persistedProfileSlug = $state<FujiFilmSimulationSlug>();
   let lastDisplayedPreviewSlug = $state<FujiFilmSimulationSlug>();
   let savedSignature = $state<string>();
@@ -137,8 +136,8 @@
     prepareAbort = undefined;
   };
 
-  const resetDisplayedPreview = (sequenceFloor = previewSequence) => {
-    lastDisplayedPreviewSequence = Math.max(lastDisplayedPreviewSequence, sequenceFloor);
+  const resetDisplayedPreview = () => {
+    lastDisplayedPreviewSequence = Math.max(lastDisplayedPreviewSequence, previewSequence);
     lastDisplayedPreviewSlug = undefined;
   };
 
@@ -243,7 +242,7 @@
   $effect(() => {
     const selectedAsset = canEdit ? asset : undefined;
     const source = canEdit ? sourceAsset : undefined;
-    const asShotSlug = getAsShotFujiProfileSlug(resolvedAsShotFilmMode);
+    const asShotSlug = getAsShotFujiProfileSlug(asShotFilmMode);
     const sequence = ++loadSequence;
     const nextDisplayContextKey = selectedAsset && source ? `${selectedAsset.id}:${source.id}` : undefined;
 
@@ -407,9 +406,7 @@
             event.edit as unknown as Array<{ id?: string; action: unknown; parameters: unknown }>,
           );
           const completedDevelopEdit = findFujiDevelopEdit(completedEdits);
-          return completedDevelopEdit
-            ? fujiDevelopSignature(completedDevelopEdit.parameters) === requestedSignature
-            : false;
+          return !!completedDevelopEdit && fujiDevelopSignature(completedDevelopEdit.parameters) === requestedSignature;
         },
         FUJI_DEVELOP_READY_TIMEOUT_MS,
         completionWait.signal,
@@ -424,7 +421,7 @@
             event.edit as unknown as Array<{ id?: string; action: unknown; parameters: unknown }>,
           );
           const failedDevelopEdit = findFujiDevelopEdit(failedEdits);
-          return failedDevelopEdit ? fujiDevelopSignature(failedDevelopEdit.parameters) === requestedSignature : false;
+          return !!failedDevelopEdit && fujiDevelopSignature(failedDevelopEdit.parameters) === requestedSignature;
         },
         FUJI_DEVELOP_READY_TIMEOUT_MS,
         completionWait.signal,
@@ -510,7 +507,7 @@
 
   const resetDevelop = () => {
     const resetSettings = defaultFujiDevelopSettings();
-    const resetProfile = getAsShotFujiProfileSlug(resolvedAsShotFilmMode);
+    const resetProfile = getAsShotFujiProfileSlug(asShotFilmMode);
     settings = resetSettings;
     profileSlug = resetProfile;
     selectorOpen = false;
@@ -591,7 +588,7 @@
           <p class="truncate text-sm font-medium text-immich-fg dark:text-immich-dark-fg">{selectedGraphic.label}</p>
           <p class="truncate text-xs text-immich-fg/60 dark:text-immich-dark-fg/60">
             {$t('fuji_develop_as_shot', {
-              values: { simulation: getFilmSimulationBySlug(getAsShotFujiProfileSlug(resolvedAsShotFilmMode)).label },
+              values: { simulation: getFilmSimulationBySlug(getAsShotFujiProfileSlug(asShotFilmMode)).label },
             })}
           </p>
         </div>
@@ -639,9 +636,9 @@
           class="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-sm font-medium [&::-webkit-details-marker]:hidden"
         >
           <span>{$t('fuji_develop_levels')}</span>
-          <span aria-hidden="true" class="text-xs text-immich-fg/60 dark:text-immich-dark-fg/60"
-            >{levelsOpen ? '−' : '+'}</span
-          >
+          <span aria-hidden="true" class="text-xs text-immich-fg/60 dark:text-immich-dark-fg/60">
+            {levelsOpen ? '−' : '+'}
+          </span>
         </summary>
         <div class="border-t border-black/10 p-3 dark:border-white/10">
           <DetailPanelDevelopSlider

@@ -1,14 +1,14 @@
 import { Injectable } from '@nestjs/common';
-import { Kysely } from 'kysely';
+import type { Kysely } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
-import { columns } from 'src/database';
-import { DummyValue, GenerateSql } from 'src/decorators';
+import { columns } from 'src/database.js';
+import { DummyValue, GenerateSql } from 'src/decorators.js';
 import {
   parsePersistedAssetEditActionItem,
   type AssetEditActionItem,
   type PersistedAssetEditActionItem,
-} from 'src/dtos/editing.dto';
-import { DB } from 'src/schema';
+} from 'src/dtos/editing.dto.js';
+import { DB } from 'src/schema/index.js';
 
 @Injectable()
 export class AssetEditRepository {
@@ -46,7 +46,7 @@ export class AssetEditRepository {
       .where('assetId', '=', assetId)
       .orderBy('sequence', 'asc')
       .execute();
-    return edits.map(parsePersistedAssetEditActionItem);
+    return edits.map((edit) => parsePersistedAssetEditActionItem(edit));
   }
 
   @GenerateSql({ params: [DummyValue.UUID] })

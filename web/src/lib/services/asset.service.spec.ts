@@ -1,146 +1,122 @@
-import { getAssetInfo } from '@immich/sdk';
+import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+import { queryClient } from '#lib/queries/client.ts';
+import { getUserConfigQuery } from '#lib/queries/config-user.query.ts';
+import { getAssetActions, handleDownloadAsset } from '#lib/services/asset.service.ts';
+import { getAssetCacheKey, setSharedLink } from '#lib/utils.ts';
+import { downloadArchive } from '#lib/utils/asset-utils.ts';
+import { payload } from '#test/common/payloads.ts';
+import { factory } from '#test/unit/factories.ts';
+import { test } from '#test/unit/fixtures.ts';
+import { setPage } from '#test/unit/mocks/app-state.svelte.ts';
 import { modalManager, toastManager } from '@immich/ui';
-import { vitest } from 'vitest';
-import { authManager } from '$lib/managers/auth-manager.svelte';
-import { getAssetActions, handleDownloadAsset } from '$lib/services/asset.service';
-import { downloadUrl, getAssetMediaUrl, setSharedLink } from '$lib/utils';
-import { getFormatter } from '$lib/utils/i18n';
-import { assetFactory } from '@test-data/factories/asset-factory';
-import { preferencesFactory } from '@test-data/factories/preferences-factory';
-import { sharedLinkFactory } from '@test-data/factories/shared-link-factory';
-import { userAdminFactory } from '@test-data/factories/user-factory';
-
-vitest.mock('@immich/ui', () => ({
-  modalManager: { show: vitest.fn() },
-  toastManager: {
-    primary: vitest.fn(),
-  },
-}));
-
-vitest.mock('$lib/utils/i18n', () => ({
-  getFormatter: vitest.fn(),
-  getPreferredLocale: vitest.fn(),
-}));
-
-vitest.mock('@immich/sdk');
-
-vitest.mock('$lib/utils', async () => {
-  const originalModule = await vitest.importActual('$lib/utils');
-  return {
-    ...originalModule,
-    sleep: vitest.fn(),
-    downloadUrl: vitest.fn(),
-    getAssetMediaUrl: vitest.fn(),
-  };
-});
-
-vi.mock(import('$lib/managers/feature-flags-manager.svelte'), function () {
-  return {
-    featureFlagsManager: { init: vi.fn(), loadFeatureFlags: vi.fn(), value: {} } as never,
-  };
-});
 
 describe('AssetService', () => {
-  describe('getAssetActions', () => {
-    beforeEach(() => {
-      authManager.setPreferences(preferencesFactory.build());
-    });
-
-    it('should allow shared link downloads if the user owns the asset and shared link downloads are disabled', () => {
-      const ownerId = 'owner';
-      const user = userAdminFactory.build({ id: ownerId });
-      const asset = assetFactory.build({ ownerId });
-      authManager.setUser(user);
-      setSharedLink(sharedLinkFactory.build({ allowDownload: false }));
-      const assetActions = getAssetActions(() => '', asset);
-      expect(assetActions.SharedLinkDownload.$if?.()).toStrictEqual(true);
-    });
-
-    it('should not allow shared link downloads if the user does not own the asset and shared link downloads are disabled', () => {
-      const ownerId = 'owner';
-      const user = userAdminFactory.build({ id: 'non-owner' });
-      const asset = assetFactory.build({ ownerId });
-      authManager.setUser(user);
-      setSharedLink(sharedLinkFactory.build({ allowDownload: false }));
-      const assetActions = getAssetActions(() => '', asset);
-      expect(assetActions.SharedLinkDownload.$if?.()).toStrictEqual(false);
-    });
-
-    it('should allow shared link downloads if shared link downloads are enabled regardless of user', () => {
-      const asset = assetFactory.build();
-      setSharedLink(sharedLinkFactory.build({ allowDownload: true }));
-      const assetActions = getAssetActions(() => '', asset);
-      expect(assetActions.SharedLinkDownload.$if?.()).toStrictEqual(true);
-    });
+  beforeEach(() => {
+    queryClient.setQueryData(getUserConfigQuery().queryKey, payload.userConfig());
   });
 
-  describe('handleDownloadAsset', () => {
-    beforeEach(() => {
-      vi.clearAllMocks();
-      vi.mocked(getAssetMediaUrl).mockImplementation(
-        ({ id, edited }) => `/api/assets/${id}/original?edited=${edited}&key=download-test-key`,
-      );
-    });
+  afterEach(() => {
+    setSharedLink(undefined);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
-    afterEach(() => vi.unstubAllGlobals());
+  test.each([
+    { owns: true, allowDownload: false, expected: true },
+    { owns: false, allowDownload: false, expected: false },
+    { owns: false, allowDownload: true, expected: true },
+  ])(
+    'allows shared-link downloads according to ownership and link permissions (%s)',
+    ({ owns, allowDownload, expected }) => {
+      authManager.setUser(factory.user({ id: owns ? 'owner' : 'non-owner' }));
+      authManager.setPreferences(factory.preferences());
+      setSharedLink(factory.sharedLink({ allowDownload }));
+      const actions = getAssetActions(() => '', factory.asset({ ownerId: 'owner' }));
+      expect(actions.SharedLinkDownload.$if?.()).toBe(expected);
+    },
+  );
 
-    it('uses the existing download link on desktop', async () => {
-      vi.stubGlobal('navigator', { userAgent: 'Macintosh', maxTouchPoints: 0 });
-      vitest.mocked(getFormatter).mockResolvedValue(() => 'Downloading');
-      const asset = assetFactory.build({ originalFileName: 'photo.jpg' });
-      await handleDownloadAsset(asset, { edited: false });
-      expect(downloadUrl).toHaveBeenCalledWith(expect.stringContaining(asset.id), 'photo.jpg');
-      expect(modalManager.show).not.toHaveBeenCalled();
-    });
+  test('uses the browser download link for the original on desktop', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'Macintosh', maxTouchPoints: 0 });
+    const activateLink = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const showModal = vi.spyOn(modalManager, 'show');
+    const asset = factory.asset({ originalFileName: 'photo.jpg' });
 
-    it('opens the in-app iOS dialog and preserves edited URLs and shared-link authorization', async () => {
-      vi.stubGlobal('navigator', { userAgent: 'iPhone', maxTouchPoints: 5 });
-      vitest.mocked(getFormatter).mockResolvedValue(() => 'Downloading');
-      setSharedLink(sharedLinkFactory.build({ key: 'download-test-key', allowDownload: true }));
-      const fetch = vi.fn().mockResolvedValue(new Response('original', { headers: { 'Content-Type': 'image/jpeg' } }));
-      vi.stubGlobal('fetch', fetch);
-      const asset = assetFactory.build({ originalFileName: 'photo.jpg' });
-      await handleDownloadAsset(asset, { edited: true });
-      expect(downloadUrl).not.toHaveBeenCalled();
-      expect(modalManager.show).toHaveBeenCalledOnce();
-      const props = vi.mocked(modalManager.show).mock.calls[0][1] as unknown as {
-        loadFiles: (signal: AbortSignal) => Promise<File[]>;
-      };
-      const signal = new AbortController().signal;
-      const files = await props.loadFiles(signal);
-      expect(getAssetMediaUrl).toHaveBeenCalledWith({
-        id: asset.id,
-        size: 'original',
-        edited: true,
-        cacheKey: asset.thumbhash,
-      });
-      const url = new URL(fetch.mock.calls[0][0], 'https://immich.test');
-      expect(url.pathname).toBe(`/api/assets/${asset.id}/original`);
-      expect(url.searchParams.get('edited')).toBe('true');
-      expect(url.searchParams.get('key')).toBe('download-test-key');
-      expect(fetch.mock.calls[0][1]).toEqual({ signal });
-      expect(await files[0].text()).toBe('original');
-    });
+    await handleDownloadAsset(asset, { edited: false });
 
-    it('should use the asset originalFileName when showing toasts', async () => {
-      const $t = vitest.fn().mockReturnValue('formatter');
-      vitest.mocked(getFormatter).mockResolvedValue($t);
-      const asset = assetFactory.build({ originalFileName: 'asset.heic' });
-      await handleDownloadAsset(asset, { edited: false });
-      expect($t).toHaveBeenNthCalledWith(1, 'downloading_asset_filename', { values: { filename: 'asset.heic' } });
-      expect(toastManager.primary).toHaveBeenCalledWith('formatter');
-    });
+    expect(activateLink).toHaveBeenCalledOnce();
+    const link = activateLink.mock.contexts[0] as HTMLAnchorElement;
+    expect(link.download).toBe('photo.jpg');
+    expect(new URL(link.href).pathname).toBe(`/api/assets/${asset.id}/original`);
+    expect(new URL(link.href).searchParams.get('edited')).toBe('false');
+    expect(showModal).not.toHaveBeenCalled();
+  });
 
-    it('should use the motion asset originalFileName when showing toasts', async () => {
-      const $t = vitest.fn().mockReturnValue('formatter');
-      vitest.mocked(getFormatter).mockResolvedValue($t);
-      const motionAsset = assetFactory.build({ originalFileName: 'asset.mov' });
-      vitest.mocked(getAssetInfo).mockResolvedValue(motionAsset);
-      const asset = assetFactory.build({ originalFileName: 'asset.heic', livePhotoVideoId: '1' });
-      await handleDownloadAsset(asset, { edited: false });
-      expect($t).toHaveBeenNthCalledWith(1, 'downloading_asset_filename', { values: { filename: 'asset.heic' } });
-      expect($t).toHaveBeenNthCalledWith(2, 'downloading_asset_filename', { values: { filename: 'asset-motion.mov' } });
-      expect(toastManager.primary).toHaveBeenCalledWith('formatter');
+  test('passes edited URLs and shared-link authorization to the in-app iOS dialog', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'iPhone', maxTouchPoints: 5 });
+    const key = 'download-test-key';
+    setSharedLink(factory.sharedLink({ key, allowDownload: true }));
+    setPage({ route: { id: '/(user)/share/[key]/[[photos=photos]]/[[assetId=id]]' }, params: { key } });
+    const activateLink = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const showModal = vi.spyOn(modalManager, 'show').mockImplementation(() => Promise.resolve(undefined as never));
+    const asset = factory.asset({ originalFileName: 'photo.jpg' });
+
+    await handleDownloadAsset(asset, { edited: true });
+
+    expect(activateLink).not.toHaveBeenCalled();
+    expect(showModal).toHaveBeenCalledOnce();
+    const props = showModal.mock.calls[0][1] as unknown as { loadFiles: (signal: AbortSignal) => Promise<File[]> };
+    const request = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('original', { headers: { 'Content-Type': 'image/jpeg' } }));
+    const signal = new AbortController().signal;
+    const files = await props.loadFiles(signal);
+    const url = new URL(String(request.mock.calls[0][0]), 'https://immich.test');
+    expect(url.pathname).toBe(`/api/assets/${asset.id}/original`);
+    expect(url.searchParams.get('edited')).toBe('true');
+    expect(url.searchParams.get('key')).toBe(key);
+    expect(url.searchParams.get('c')).toBe(getAssetCacheKey(asset));
+    expect(request.mock.calls[0][1]).toEqual({ signal });
+    expect(await files[0].text()).toBe('original');
+  });
+
+  test('shares an edited archive on iOS without submitting a download form', async ({ api, data }) => {
+    vi.stubGlobal('navigator', { userAgent: 'iPhone', maxTouchPoints: 5 });
+    const key = 'archive-test-key';
+    setPage({ route: { id: '/(user)/share/[key]/[[photos=photos]]/[[assetId=id]]' }, params: { key } });
+    const image = factory.asset();
+    data.addAssets(image);
+    const submitForm = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const showModal = vi.spyOn(modalManager, 'show').mockImplementation(() => Promise.resolve(undefined as never));
+
+    await downloadArchive('assets', { assetIds: [image.id] });
+
+    await vi.waitFor(() => expect(showModal).toHaveBeenCalledOnce());
+    expect(submitForm).not.toHaveBeenCalled();
+    const props = showModal.mock.calls[0][1] as unknown as { loadFiles: (signal: AbortSignal) => Promise<File[]> };
+    const [file] = await props.loadFiles(new AbortController().signal);
+    expect(api.getDownloadInfo).toHaveBeenCalledWith({ params: { key }, body: { assetIds: [image.id] } });
+    expect(api.downloadArchive).toHaveBeenCalledWith({
+      params: { key },
+      body: { assetIds: [image.id], archiveName: file.name.slice(0, -4), edited: true },
     });
+    expect(file.name).toMatch(/^assets-.*\.zip$/);
+    expect(file.type).toBe('application/zip');
+  });
+
+  test('uses original filenames for the image and motion video downloads and toasts', async ({ data }) => {
+    const activateLink = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const toast = vi.spyOn(toastManager, 'primary');
+    const motion = factory.asset({ originalFileName: 'asset.mov' });
+    const image = factory.asset({ originalFileName: 'asset.heic', livePhotoVideoId: motion.id });
+    data.addAssets([image, motion]);
+
+    await handleDownloadAsset(image, { edited: false });
+
+    expect(activateLink.mock.contexts.map((link) => (link as HTMLAnchorElement).download)).toEqual([
+      'asset.heic',
+      'asset-motion.mov',
+    ]);
+    expect(toast).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,4 +1,4 @@
-import { JobName } from 'src/enum';
+import { JobName } from 'src/enum.js';
 
 // These handlers re-fetch the asset/path on every attempt and write derived
 // metadata/files idempotently. Do not opt unrelated jobs into retries.

@@ -1,14 +1,14 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { OnEvent } from 'src/decorators';
-import { mapAsset } from 'src/dtos/asset-response.dto';
-import { JobCreateDto } from 'src/dtos/job.dto';
-import { AssetType, AssetVisibility, IntegrityReport, JobName, JobStatus, ManualJobName } from 'src/enum';
-import { ArgsOf } from 'src/repositories/event.repository';
-import { BaseService } from 'src/services/base.service';
-import { JobItem } from 'src/types';
-import { hexOrBufferToBase64 } from 'src/utils/bytes';
-import { getAssetEditRevision } from 'src/utils/editor';
-import { isRetryableAssetProcessingJob } from 'src/utils/job-retry';
+import { OnEvent } from 'src/decorators.js';
+import { mapAsset } from 'src/dtos/asset-response.dto.js';
+import { JobCreateDto } from 'src/dtos/job.dto.js';
+import { AssetType, AssetVisibility, IntegrityReport, JobName, JobStatus, ManualJobName } from 'src/enum.js';
+import { ArgsOf } from 'src/repositories/event.repository.js';
+import { BaseService } from 'src/services/base.service.js';
+import type { JobItem } from 'src/types.js';
+import { hexOrBufferToBase64 } from 'src/utils/bytes.js';
+import { getAssetEditRevision } from 'src/utils/editor.js';
+import { isRetryableAssetProcessingJob } from 'src/utils/job-retry.js';
 
 const asJobItem = (dto: JobCreateDto): JobItem => {
   switch (dto.name) {
@@ -101,11 +101,7 @@ export class JobService extends BaseService {
     } catch (error: Error | any) {
       await this.eventRepository.emit('JobError', { job, error });
       await this.onFailed(job);
-      // BullMQ only retries rejected processors. Logging and resolving here
-      // would incorrectly mark the job complete and discard it.
-      if (job.name === JobName.FujiFileCleanup || isRetryableAssetProcessingJob(job.name)) {
-        throw error instanceof Error ? error : new Error(String(error));
-      }
+      throw error instanceof Error ? error : new Error(String(error));
     } finally {
       await this.eventRepository.emit('JobComplete', queueName, job);
     }
@@ -152,9 +148,7 @@ export class JobService extends BaseService {
     }
   }
 
-  /**
-   * Queue follow up jobs
-   */
+  /** Queue follow up jobs */
   private async onDone(item: JobItem) {
     switch (item.name) {
       case JobName.SidecarCheck: {
@@ -178,11 +172,8 @@ export class JobService extends BaseService {
       }
 
       case JobName.PersonGenerateThumbnail: {
-        const { id } = item.data;
-        const person = await this.personRepository.getById(id);
-        if (person) {
-          this.websocketRepository.clientSend('on_person_thumbnail', person.ownerId, person.id);
-        }
+        const { ownerId, personGroupId } = item.data;
+        this.websocketRepository.clientSend('on_person_thumbnail', ownerId, personGroupId);
         break;
       }
 

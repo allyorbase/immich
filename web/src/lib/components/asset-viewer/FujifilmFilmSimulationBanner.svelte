@@ -1,6 +1,6 @@
 <script lang="ts">
+  import type { FilmSimulationBannerConfig } from '#lib/utils/film-simulation-banner.ts';
   import { onMount } from 'svelte';
-  import type { FilmSimulationBannerConfig } from '$lib/utils/film-simulation-banner';
 
   interface Props {
     config: FilmSimulationBannerConfig;
@@ -297,8 +297,10 @@
       text-anchor="middle"
       textLength={monogramLength}
       lengthAdjust="spacingAndGlyphs"
-      class="monogram">{config.monogram}</text
+      class="monogram"
     >
+      {config.monogram}
+    </text>
 
     <rect x="1565" y="176" width="233" height="267" rx="20" class="counter-outline" />
     <text x="1682" y="382" text-anchor="middle" textLength="150" lengthAdjust="spacingAndGlyphs" class="counter-number">
@@ -334,15 +336,19 @@
             y="566"
             text-anchor="middle"
             textLength={textLength(parameter.top, 92)}
-            lengthAdjust="spacingAndGlyphs">{parameter.top}</text
+            lengthAdjust="spacingAndGlyphs"
           >
+            {parameter.top}
+          </text>
           <text
             x={parameterCenters[index]}
             y="616"
             text-anchor="middle"
             textLength={textLength(parameterBottom(index))}
-            lengthAdjust="spacingAndGlyphs">{parameterBottom(index)}</text
+            lengthAdjust="spacingAndGlyphs"
           >
+            {parameterBottom(index)}
+          </text>
           <path d={`M${parameterCenters[index] - 50} 634H${parameterCenters[index] + 50}`} />
         </g>
         {#if index < parameterSeparators.length}

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { canPreviewDownload, canShareFiles } from '$lib/utils/ios-download';
+  import { canPreviewDownload, canShareFiles, shareFiles } from '#lib/utils/ios-download.ts';
   import { Button, Modal, ModalBody, ModalFooter } from '@immich/ui';
   import { mdiDownload } from '@mdi/js';
   import { onMount } from 'svelte';
@@ -34,7 +34,7 @@
     try {
       // Keep this directly in the click handler: awaiting anything first can
       // lose the user activation required to open the iOS share sheet.
-      await navigator.share({ files: [...files] });
+      await shareFiles([...files]);
       if (!controller.signal.aborted) {
         close();
       }

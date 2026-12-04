@@ -1,17 +1,17 @@
+import { factory } from '#test/unit/factories.ts';
 import { AssetTypeEnum, AssetVisibility } from '@immich/sdk';
-import { assetFactory } from '@test-data/factories/asset-factory';
 import { getLightroomAsset, getLightroomUrl, isLightroomDesktop, openInLightroom } from './lightroom';
 
 const assetId = 'a478ed96-9ef8-4452-847a-864e784b59b7';
 
 describe('Lightroom RAW preference', () => {
-  const jpeg = assetFactory.build({
+  const jpeg = factory.asset({
     originalFileName: 'photo.jpg',
     originalPath: '/photos/photo.jpg',
     type: AssetTypeEnum.Image,
     isOffline: false,
   });
-  const raw = assetFactory.build({
+  const raw = factory.asset({
     originalFileName: 'photo.RAF',
     originalPath: '/photos/photo.RAF',
     type: AssetTypeEnum.Image,

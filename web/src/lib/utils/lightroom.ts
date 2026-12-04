@@ -1,5 +1,5 @@
+import { isIOSBrowser } from '#lib/utils/ios-download.ts';
 import { AssetTypeEnum, AssetVisibility, type AssetResponseDto, type StackResponseDto } from '@immich/sdk';
-import { isIOSBrowser } from '$lib/utils/ios-download';
 
 // Camera RAW formats supported by the server's mime-types.ts (PSD is not a camera RAW).
 const rawExtension =

@@ -10,8 +10,8 @@ select
 from
   "asset"
 where
-  "type" = 'IMAGE'
-  and "status" = 'active'
+  "type" = $1
+  and "status" = $2
   and "deletedAt" is null
   and "stackId" is null
 
@@ -70,6 +70,8 @@ select
           "asset"."deletedAt" is null
           and "asset"."stackId" = "stack"."id"
           and "asset"."visibility" in ('archive', 'timeline')
+        order by
+          "asset"."fileCreatedAt" asc
       ) as agg
   ) as "assets"
 from
@@ -156,6 +158,8 @@ select
           "asset"."deletedAt" is null
           and "asset"."stackId" = "stack"."id"
           and "asset"."visibility" in ('archive', 'timeline')
+        order by
+          "asset"."fileCreatedAt" asc
       ) as agg
   ) as "assets"
 from
